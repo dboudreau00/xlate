@@ -61,7 +61,7 @@ curl -s $XL/healthz
 ```
 
 ```json
-{"ok":true,"version":"0.5.0","accounts":0,"uptime_sec":3}
+{"ok":true,"version":"0.5.1","accounts":0,"uptime_sec":3}
 ```
 
 > Without `XLATE_ADMIN_TOKEN`, xlate generates a token and prints it at startup. That is fine for a first look, but it changes on every restart — pin it once you're doing anything real.
@@ -453,7 +453,7 @@ curl -s -X POST $XL/api/admin/accounts/acme/rotate \
 {"token":"xk_new…","side":"a","kind":"inbound"}
 ```
 
-The old token stops working immediately. The audit trail records *which slot* rotated, never the value.
+The old token stops working immediately, so if you ran that, run the `export ATOK=` line from step 2 again. The audit trail records *which slot* rotated, never the value.
 
 ## 10. Watch the tripwire fire
 
@@ -567,14 +567,14 @@ Rejections are also written to the audit trail as `account.rejected` with the of
 
 ## Going to production
 
-Before you point anything real at this:
+[DEPLOYMENT.md](DEPLOYMENT.md) is the full guide, from an empty server to upgrades and restores. The short version, before you point anything real at this:
 
 - **Pin the admin token** (`XLATE_ADMIN_TOKEN`) and put xlate behind TLS — either `-tls-cert`/`-tls-key` or a terminating proxy. Tokens are bearer credentials in plaintext on the wire otherwise.
 - **The state file contains credentials in plaintext.** It's written `0600`; keep it on a disk you control and out of version control (the shipped `.gitignore` already excludes it).
 - **Enable alerts**: `-alert-webhook` plus `-alert-secret`. An unsigned webhook is spoofable, which defeats the point of a security signal.
 - **Ship the audit trail off-host.** It's line-oriented JSONL, so any log shipper works. Tamper-evidence catches edits and truncation, but an attacker with write access and the source can rebuild the chain; comparing tails off-host is what makes it strong.
-- **Only turn on `-trust-proxy` if a proxy in front strips client-supplied `X-Forwarded-For`.** That value feeds tripwire forensics, and it's attacker-controlled otherwise.
-- **Cap concurrency around 32 in-flight requests per instance** and put a rate limiter in front. A partner that should be held to a quota gets `"rate_limit_per_min"` on its account. Throughput peaks there (~3 500 req/s on an i9; see *Performance* in the README) and degrades beyond it. The tripwire is an anomaly detector, not a rate limiter, and every refused request still costs an audit fsync (concurrent requests share one; see *Performance* in the README).
+- **Only turn on `-trust-proxy` if a proxy in front replaces client-supplied `X-Forwarded-For`.** That value feeds tripwire forensics, and it's attacker-controlled otherwise.
+- **Put a rate limiter in front, and cap concurrency** where latency stops being acceptable (one instance levelled off near 4 000 req/s on an i9; see *Performance* in the README). A partner that should be held to a quota gets `"rate_limit_per_min"` on its account. The tripwire is an anomaly detector, not a rate limiter, and every refused request still costs an audit fsync (concurrent requests share one; see *Performance* in the README).
 - **Target URLs are unrestricted by design**, so admin access implies SSRF reach. Egress-filter if untrusted people can reach the control plane.
 
 Clean up the demo:

@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -54,8 +55,12 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 0, // governed by per-request context
 		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		ForceAttemptHTTP2:     true,
+		// An account sends everything to one host, and net/http keeps only two
+		// idle connections per host unless told otherwise: past two requests in
+		// flight nearly every one would pay for a new connection.
+		MaxIdleConnsPerHost: 100,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
 	}
 	return &Server{
 		store:      store,
@@ -486,14 +491,28 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	entry.Upstream = resp.StatusCode
+	// From here on the destination has the request and may have acted on it, so
+	// an answer that cannot be relayed still leaves a record.
+	unusable := func(kind, code, msg string) {
+		fail(http.StatusBadGateway, code, msg)
+		s.auditEmit("account:"+id, "ingest.error", map[string]any{
+			"account": id, "dir": dirStr, "method": method, "kind": kind, "upstream": resp.StatusCode,
+		})
+	}
+	if resp.StatusCode < 200 {
+		// Not a final status. Relaying it would panic in WriteHeader (below
+		// 100) or leave the caller waiting for the real answer.
+		unusable("status", "upstream_failed", "upstream request failed")
+		return
+	}
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, s.maxBody+1))
 	if err != nil {
-		fail(http.StatusBadGateway, "upstream_read", "error reading upstream response")
+		unusable("read", "upstream_read", "error reading upstream response")
 		return
 	}
 	if int64(len(respBody)) > s.maxBody {
-		fail(http.StatusBadGateway, "upstream_oversize", "upstream response too large")
+		unusable("oversize", "upstream_oversize", "upstream response too large")
 		return
 	}
 	entry.RespBytes = len(respBody)
@@ -786,20 +805,12 @@ func (s *Server) handleDiscoverSet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
-	acct, ok := s.store.Get(id)
-	if !ok {
-		jsonError(w, http.StatusNotFound, "account not found")
-		return
+	var until *time.Time
+	if *in.Minutes > 0 {
+		u := time.Now().UTC().Add(time.Duration(*in.Minutes) * time.Minute)
+		until = &u
 	}
-	updated := acct.clone()
-	if *in.Minutes == 0 {
-		updated.DiscoverUntil = nil
-	} else {
-		until := time.Now().UTC().Add(time.Duration(*in.Minutes) * time.Minute)
-		updated.DiscoverUntil = &until
-	}
-	enabled := updated.Enabled
-	out, err := s.store.Update(&accountInput{Account: *updated, Enabled: &enabled})
+	out, err := s.store.SetDiscoverUntil(id, until)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -1032,8 +1043,14 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		jsonError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, errAccountExists):
 		jsonErrorCode(w, http.StatusConflict, "already_exists", err.Error())
-	default:
+	case isRejection(err):
 		writeValidationError(w, err)
+	default:
+		// The document was fine and saving it failed: a full disk, a read-only
+		// mount, a directory xlate does not own. That is the server's fault, so
+		// not a 400, and the detail (a path) goes to the log, not the caller.
+		log.Printf("STATE WRITE FAILED: %v", err)
+		jsonError(w, http.StatusInternalServerError, "could not save the change; nothing was changed, see the server log")
 	}
 }
 
@@ -1071,13 +1088,16 @@ func jsonError(w http.ResponseWriter, status int, msg string) {
 // first X-Forwarded-For hop instead. Off by default because XFF is
 // attacker-controlled unless a trusted proxy strips it — and this value
 // feeds tripwire forensics.
+//
+// The hop must be an address. A proxy that appends instead of replacing hands
+// over whatever the client wrote, and this value goes into an audit record
+// before authentication: a header near net/http's 1 MB limit made a record too
+// long to read back, and xlate could not start again.
 func (s *Server) clientIP(r *http.Request) string {
 	if s.trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if i := strings.IndexByte(xff, ','); i > 0 {
-				return strings.TrimSpace(xff[:i])
-			}
-			return strings.TrimSpace(xff)
+		hop, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
+		if ip, ok := parseHop(strings.TrimSpace(hop)); ok {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -1085,6 +1105,21 @@ func (s *Server) clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// parseHop reads one X-Forwarded-For entry, with or without a port, and
+// returns the address in its canonical form. The zone is dropped: it is free
+// text.
+func parseHop(s string) (string, bool) {
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return "", false
+		}
+		addr = ap.Addr()
+	}
+	return addr.WithZone("").String(), true
 }
 
 // classifyNetErr buckets upstream failures for the audit trail so

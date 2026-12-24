@@ -318,6 +318,7 @@ func (s *Store) Create(input *accountInput) (*Account, error) {
 	}
 	now := time.Now().UTC()
 	in.CreatedAt, in.UpdatedAt = now, now
+	in.DiscoverUntil = nil // opened only through SetDiscoverUntil
 	prev := s.snapshotLocked()
 	s.state.Accounts = append(s.state.Accounts, in.clone())
 	if err := s.persistOrRollbackLocked(prev); err != nil {
@@ -348,6 +349,10 @@ func (s *Store) Update(input *accountInput) (*Account, error) {
 	}
 	in.CreatedAt = cur.CreatedAt
 	in.UpdatedAt = time.Now().UTC()
+	// The discovery window belongs to its own route, which audits it. A client
+	// that saves the document it loaded earlier would otherwise close a window
+	// opened since, or reopen one that was closed, with nothing on the trail.
+	in.DiscoverUntil = cur.DiscoverUntil
 	prev := s.snapshotLocked()
 	s.state.Accounts[i] = in.clone()
 	if err := s.persistOrRollbackLocked(prev); err != nil {
@@ -428,6 +433,26 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 		return err
 	}
 	return nil
+}
+
+// SetDiscoverUntil persists only the discovery window; nil closes it. Like
+// SetEnabled it never writes back a copy of the account loaded earlier, so a
+// token rotated at the same moment stays rotated.
+func (s *Store) SetDiscoverUntil(id string, until *time.Time) (*Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, cur := s.findLocked(id)
+	if cur == nil {
+		return nil, fmt.Errorf("%w: %q", errAccountNotFound, id)
+	}
+	before := cur.clone()
+	cur.DiscoverUntil = until
+	cur.UpdatedAt = time.Now().UTC()
+	if err := s.persistLocked(); err != nil {
+		*cur = *before
+		return nil, err
+	}
+	return cur.clone(), nil
 }
 
 func mergeTokens(in *Endpoint, cur Endpoint) {

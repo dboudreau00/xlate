@@ -166,6 +166,8 @@ func headerSafe(s string) bool {
 // every credential in the state file. The error never echoes the value.
 func checkAdminToken(tok string) error {
 	switch {
+	case isPlaceholder(tok):
+		return errors.New("admin token is still the placeholder from the example file; set your own")
 	case len(tok) < minTokenLen:
 		return fmt.Errorf("admin token must be at least %d characters", minTokenLen)
 	case len(tok) > maxTokenLen:
@@ -174,6 +176,13 @@ func checkAdminToken(tok string) error {
 		return errors.New("admin token must contain only printable non-space ASCII")
 	}
 	return nil
+}
+
+// isPlaceholder recognises the values deploy/xlate.env.example ships with.
+// They are public, and long enough to pass every other rule, so a file copied
+// without editing would otherwise start a gateway anyone can administer.
+func isPlaceholder(s string) bool {
+	return strings.HasPrefix(strings.ToLower(s), "replace-me")
 }
 
 // printableText rejects control characters (including CR/LF and NUL) in

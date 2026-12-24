@@ -4,13 +4,35 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-24
+
 ### Added
 
 - Field maps can address a body that is itself a JSON array. A path that starts with `[]` (`[].sku`) maps the elements, in a POST, PUT or PATCH body and in any answer. It applies only where a row addresses the top level: without one, a bare request body is still `400 bad_json` and a bare answer is still relayed raw.
+- [DEPLOYMENT.md](DEPLOYMENT.md): a full guide from an empty server to TLS, the first integration, alerts, backups, audit-trail rotation, upgrades, rollback and troubleshooting.
 
 ### Changed
 
-- Go 1.26.11 is pinned, in `go.mod` and in the Dockerfile's build image. It clears GO-2026-6859 in net/http, which govulncheck reported on 1.26.10.
+- **xlate refuses to start on the placeholder admin token or alert secret from `deploy/xlate.env.example`.** They are published and passed every other rule. If you run on them, set your own before you upgrade.
+- `-alert-webhook` must be an absolute `http(s)` URL, or startup fails. A URL without a scheme used to surface as `alert.failed` during the first real attack.
+- `discover_until` in an account document is ignored. The discovery window has its own route.
+- A change that could not be saved answers `500 internal` and is logged as `STATE WRITE FAILED`. It was a `400` that quoted a path on the host, and the server logged nothing.
+- Go 1.26.12 is pinned, in `go.mod` and in the Dockerfile's build image. It clears GO-2026-7049, GO-2026-7051 and GO-2026-7052 in net/http. (1.26.11 had cleared GO-2026-6859.)
+
+### Fixed
+
+- Connections to a destination are reused under concurrent traffic. Only two were kept before (Go's default), so most requests opened a new one and threw it away. On Windows, load tests with 128 callers ran the host out of ports, forwards failed, and in some runs the process was killed at Go's limit of 10,000 threads, nearly all of them closing sockets. Linux showed neither.
+- Opening or closing field discovery wrote back the whole account as loaded a moment earlier, so a token rotated at the same time was undone and the retired one worked again.
+- Saving an account in the console sent back the inbound tokens, outbound tokens and enabled flag it had loaded. An editor left open could revive a rotated token or re-enable an account the tripwire had frozen. It now sends them only if they were changed.
+- In the console, tabbing into an outbound token field and typing added to the old token instead of replacing it.
+- Saving an account could close a discovery window opened since the editor loaded, or reopen one that had been stopped, with nothing on the audit trail.
+- A second xlate started on the same port and files wrote into the running instance's audit trail before it failed, and the trail stopped verifying. It now stops before opening either file, and so does a start with a certificate that cannot be loaded.
+- With `-trust-proxy`, an oversized `X-Forwarded-For` could write an audit record too long to read back, and xlate would not start again. Only an IP address is accepted now.
+- An answer that was cut off, was over `-max-body` or had no final status left no audit record, though the destination had received the request. It is an `ingest.error` now. A status below 100 also panicked the handler.
+- A trail whose last record had lost its newline stopped verifying after the next start. The newline is put back.
+- `-verify-audit` accepted extra text or unknown fields on a record's line.
+- Field discovery offered names that contain a dot, or were shortened for display, as mappable. No row could match them.
+- The documented Docker command generated an admin token without showing it, and the systemd steps never installed the unit.
 
 ## [0.5.0] - 2026-11-02
 

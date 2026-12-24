@@ -124,6 +124,16 @@ func OpenAudit(path string) (*AuditLog, error) {
 		f.Close()
 		return nil, err
 	}
+	if a.end > st.Size() {
+		// The last record is whole and only its newline is missing. Appending
+		// after it as it stands would put two records on one line, and the
+		// chain would never verify again.
+		if _, err := f.WriteAt([]byte{'\n'}, st.Size()); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("audit: cannot finish the last line: %w", err)
+		}
+		log.Print("audit: the last record had lost its newline; added it back")
+	}
 	if tail := st.Size() - a.end; tail > 0 {
 		raw := make([]byte, int(min(tail, 4096)))
 		if _, err := f.ReadAt(raw, a.end); err == nil && !bytes.Contains(raw, []byte{'\n'}) {
@@ -322,7 +332,14 @@ func VerifyAudit(path string, out io.Writer) error {
 		var r AuditRecord
 		rdec := json.NewDecoder(strings.NewReader(txt))
 		rdec.UseNumber()
-		if err := rdec.Decode(&r); err != nil {
+		// The hash covers the fields a record has, so anything else on the line
+		// has to be refused here or it could be added without a trace.
+		rdec.DisallowUnknownFields()
+		err := rdec.Decode(&r)
+		if err == nil {
+			err = ensureNoTrailingData(rdec)
+		}
+		if err != nil {
 			// A newline-less final fragment is crash damage, not
 			// tampering — say so, or an operator reads a power cut as a
 			// breach. The server repairs it on its next start.

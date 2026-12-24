@@ -1,7 +1,7 @@
 # Build a static binary, then ship it on a base with nothing else on it.
 # The admin console is embedded, so the final image is one file plus certs.
-# golang:1.26.11-alpine
-FROM golang@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
+# golang:1.26.12-alpine
+FROM golang@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
 WORKDIR /src
 
 # Nothing outside the standard library, so there is nothing to download —

@@ -3,8 +3,13 @@
 #   sudo useradd --system --no-create-home --shell /usr/sbin/nologin xlate
 #   sudo install -m 0755 xlate /usr/local/bin/xlate
 #   sudo install -d -o xlate -g xlate -m 0700 /var/lib/xlate /var/log/xlate
-#   sudo install -m 0600 -o root -g root xlate.env /etc/xlate.env   # holds the admin token
+#   sudo install -m 0600 -o root -g root xlate.env.example /etc/xlate.env   # then edit it: both values
+#   sudo install -m 0644 xlate.service /etc/systemd/system/xlate.service
+#   sudo systemctl daemon-reload
 #   sudo systemctl enable --now xlate
+#
+# DEPLOYMENT.md walks through this and everything after it. Change flags in a
+# drop-in (/etc/systemd/system/xlate.service.d/local.conf), not in this file.
 #
 # Verify the audit chain at any time:
 #   sudo -u xlate /usr/local/bin/xlate -verify-audit /var/log/xlate/trail.jsonl

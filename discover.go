@@ -248,10 +248,12 @@ func walkShape(prefix string, v any, depth int, inElem bool, emit func(path, typ
 		sort.Strings(keys)
 		for _, k := range keys {
 			child := joinPath(prefix, safeKey(k))
-			// A key that itself holds brackets would read as an array path
-			// below it, and a map cannot address it: nothing under it is mappable.
+			// A key no path can name (it holds brackets or a dot, is padded with
+			// spaces, or was cleaned or shortened above) is listed, but neither
+			// it nor anything under it is offered as mappable: the row would be
+			// saved and never match.
 			emitChild := emit
-			if strings.ContainsAny(k, "[]") {
+			if strings.ContainsAny(k, "[].") || strings.TrimSpace(k) != k || safeKey(k) != k {
 				emitChild = func(path, typ string, _ bool) { emit(path, typ, false) }
 			}
 			switch t[k].(type) {
