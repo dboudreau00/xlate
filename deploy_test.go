@@ -174,6 +174,29 @@ func TestSavingAnAccountLeavesTheDiscoveryWindowAlone(t *testing.T) {
 	}
 }
 
+func TestDiscoveryOffersOnlyPathsAMapCanReach(t *testing.T) {
+	long := strings.Repeat("k", maxDiscoverKeyLen+1)
+	payload := map[string]any{
+		"plain": "v", "a.b": "v", " padded": "v", long: "v",
+		"dotted.parent": map[string]any{"child": "v"},
+		"nested":        map[string]any{"child": "v"},
+	}
+	s := NewSchemaStore()
+	s.Observe("x", AtoB, payload)
+	got := map[string]bool{}
+	for _, f := range s.Report("x", AtoB).Fields {
+		if f.Mappable {
+			got[f.Path] = true
+			if _, ok := getPath(payload, f.Path); !ok || validateDotPath(f.Path) != nil {
+				t.Errorf("%q is offered but no row can reach it", f.Path)
+			}
+		}
+	}
+	if len(got) != 2 || !got["plain"] || !got["nested.child"] {
+		t.Errorf("want plain and nested.child, got %v", got)
+	}
+}
+
 // A last line that is whole but lost its newline used to be joined by the next
 // record, and the chain never verified again.
 func TestAuditFinishesALineWithoutItsNewline(t *testing.T) {

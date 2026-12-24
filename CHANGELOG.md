@@ -28,6 +28,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 - An answer that was cut off, was over `-max-body` or had no final status left no audit record, though the destination had received the request. It is an `ingest.error` now. A status below 100 also panicked the handler.
 - A trail whose last record had lost its newline stopped verifying after the next start. The newline is put back.
 - `-verify-audit` accepted extra text or unknown fields on a record's line.
+- Field discovery offered names that contain a dot, or were shortened for display, as mappable. No row could match them.
 
 ## [0.5.0] - 2026-11-02
 
