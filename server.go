@@ -55,8 +55,12 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 0, // governed by per-request context
 		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		ForceAttemptHTTP2:     true,
+		// An account sends everything to one host, and net/http keeps only two
+		// idle connections per host unless told otherwise: past two requests in
+		// flight nearly every one would pay for a new connection.
+		MaxIdleConnsPerHost: 100,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
 	}
 	return &Server{
 		store:      store,

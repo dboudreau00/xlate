@@ -440,12 +440,12 @@ Measured on an i9-11900K (8 cores / 16 threads, Windows), xlate and a mock upstr
 
 | Concurrency | Throughput | p50 | p95 | p99 |
 |---|---|---|---|---|
-| 1 | 682 req/s | 1.3 ms | 2.3 ms | 2.8 ms |
-| 8 | 1 981 req/s | 3.7 ms | 6.7 ms | 8.4 ms |
-| 32 | **3 544 req/s** | 7.3 ms | 19.4 ms | 27.6 ms |
-| 128 | 2 241 req/s | 7.9 ms | 120 ms | 165 ms |
+| 1 | 433 req/s | 2.2 ms | 3.0 ms | 3.5 ms |
+| 8 | 2 716 req/s | 3.0 ms | 4.0 ms | 6.0 ms |
+| 32 | **3 961 req/s** | 6.0 ms | 17.6 ms | 24.6 ms |
+| 128 | 3 697 req/s | 25 ms | 86 ms | 128 ms |
 
-Throughput peaks around 32 in-flight requests and degrades past it, so cap concurrency there rather than letting it grow unbounded.
+On this machine throughput levels off around 32 in-flight requests, and more callers only wait longer. In a Linux container on the same machine it kept rising to 128. Measure on your own hardware, and cap concurrency in front of xlate where latency stops being acceptable to you.
 
 Translation itself is not the cost. The engine is roughly a microsecond:
 
@@ -537,7 +537,7 @@ One process, three parts. The **data plane** (`/t/{account}/{a2b|b2a}`) runs eve
 - The audit trail is tamper-evident, not tamper-proof. Someone with write access and the code can rebuild the chain, so ship the trail off-host and compare tails for a stronger guarantee.
 - Target URLs are admin-supplied and unrestricted, so an untrusted admin is an SSRF primitive. Egress-filter the host.
 - Unknown accounts answer `404` before the tripwire, so account IDs can be probed without being counted.
-- Throughput peaks near 32 in-flight requests (about 3,500 req/s in the benchmark above) and falls past that. Cap concurrency in front.
+- Past a few thousand requests a second (about 4,000 in the benchmark above) more callers add latency, not throughput. Cap concurrency in front.
 - The only value transform is date conversion. Arrays are mapped one level deep, plus a top-level array.
 - Everything else that is not supported is listed under [Deliberately out of scope](#deliberately-out-of-scope).
 

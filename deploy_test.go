@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -289,5 +291,45 @@ func TestUnusableAnswersAreOnTheTrail(t *testing.T) {
 				t.Error("the answer panicked the handler")
 			}
 		})
+	}
+}
+
+// Every account talks to one host, and net/http keeps two idle connections per
+// host by default, so concurrent traffic reconnected on nearly every request.
+func TestUpstreamConnectionsAreReused(t *testing.T) {
+	var opened atomic.Int64
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(2 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	up.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	up.Start()
+	defer up.Close()
+
+	ts := newAPI(t)
+	acct := mustCreate(t, ts, map[string]any{"id": "x", "b": map[string]any{"target_url": up.URL}})
+	tok := sideToken(acct, "a")
+	const workers, each = 16, 20
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < each; j++ {
+				if r := call(t, ts, "POST", "/t/x/a2b", tok, `{"k":1}`); r.status != 200 {
+					t.Errorf("got %d %s", r.status, r.body)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if n := opened.Load(); n > 2*workers {
+		t.Errorf("%d requests from %d callers opened %d connections", workers*each, workers, n)
 	}
 }
