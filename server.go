@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Server struct {
@@ -584,11 +585,20 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	entry.RespBytes = len(respBody)
 
 	// Reverse-map JSON object responses so the caller reads its own
-	// vocabulary on the return leg. Anything else passes through raw.
+	// vocabulary on the return leg. Anything else passes through raw. The body
+	// decides, not its label: frameworks send JSON as text/plain, as text/html
+	// or with no Content-Type at all, and going by that would hand the caller
+	// the destination's field names. The first byte keeps text and HTML away
+	// from the decoder.
 	ct := resp.Header.Get("Content-Type")
 	outResp := respBody
-	if strings.Contains(ct, "json") && len(respBody) > 0 {
-		if rm, err := decodeBody(respBody, addressesRoot(acct.Map, dir.Reverse())); err == nil {
+	rooted := addressesRoot(acct.Map, dir.Reverse())
+	// A byte order mark is not part of the document, and the decoder refuses
+	// it. Bytes that are not UTF-8 it would turn into U+FFFD, so a body with
+	// any is relayed as it came.
+	doc := bytes.TrimPrefix(respBody, utf8BOM)
+	if first := leadingByte(doc); (first == '{' || (rooted && first == '[')) && utf8.Valid(doc) {
+		if rm, err := decodeBody(doc, rooted); err == nil {
 			rr := Translate(rm, acct.Map, dir.Reverse(), TranslateOptions{Strict: acct.StrictTransforms})
 			if len(rr.Failed) > 0 || len(rr.Refused) > 0 {
 				// The destination has already acted on the request, so this

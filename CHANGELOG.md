@@ -6,6 +6,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ### Changed
 
+- An answer that is one JSON object is translated whatever its `Content-Type` says. Without a JSON label it used to reach the caller in the destination's own field names. Under strict transforms such an answer can now be refused with `502 upstream_invalid`. A byte order mark in front of the JSON no longer stops the translation. A body with bytes that are not UTF-8 is relayed as it came, where translating used to replace them.
 - A request may carry 64 KiB of request line and headers. It was 1 MiB.
 
 ### Fixed

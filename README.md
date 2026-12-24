@@ -163,6 +163,8 @@ Pipeline: method check → tripwire gate → authenticate → rate limit → val
 
 The body of a POST, PUT or PATCH must be exactly one JSON object (or, where a row addresses one, one JSON array: see [Top-level arrays](#top-level-arrays)) — trailing bytes after it are refused rather than silently dropped, so xlate and the destination can never read the same request two different ways. Correlation headers are checked for length and header-safety before they are forwarded.
 
+An answer is translated when its body is one JSON object (or an array a row addresses), whatever its `Content-Type` says. Many frameworks send JSON as `text/plain` or `text/html`, or with no label. The label is relayed as it came, and an answer without one goes out as `application/json`. A byte order mark in front of the JSON is dropped. Any other body is relayed byte for byte, and so is one with bytes that are not UTF-8, which translating would damage.
+
 Errors are a stable envelope: `{"error": "<human>", "code": "<machine>"}`.
 
 | Status | `code` | Meaning |

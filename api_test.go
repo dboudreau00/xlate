@@ -574,6 +574,67 @@ func TestAPIIngestValidation(t *testing.T) {
 	})
 }
 
+// What an answer is called does not decide whether it is translated: a
+// framework's default label, or none, let one through in the destination's own
+// field names.
+func TestAPIAnswersAreTranslatedWhateverTheirLabel(t *testing.T) {
+	const object, translated = `{"payment_proof":"P-1","extra":1}`, `{"extra":1,"payment_id":"P-1"}`
+	var ct, reply string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["Content-Type"] = nil // keeps net/http from guessing one
+		if ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		_, _ = io.WriteString(w, reply)
+	}))
+	defer up.Close()
+	ts := newAPI(t)
+	doc := func(id string, more map[string]any) string {
+		d := map[string]any{"id": id, "b": map[string]any{"target_url": up.URL}, "map": []map[string]any{
+			{"a": "payment_id", "b": "payment_proof"},
+			{"a": "paid_at", "b": "paid_epoch", "transform": map[string]any{"kind": "date", "a_format": "rfc3339", "b_format": "unix"}}}}
+		for k, v := range more {
+			d[k] = v
+		}
+		return sideToken(mustCreate(t, ts, d), "a")
+	}
+	tok := doc("plain", nil)
+	strict := doc("strict", map[string]any{"strict_transforms": true})
+	list := doc("list", map[string]any{"map": []map[string]any{{"a": "[].sku", "b": "[].code"}}})
+
+	const html = "<!doctype html>\n<p>{\"payment_proof\": \"P-1\"}</p>\n"
+	// "Montréal" in ISO 8859-1: the decoder would turn the byte into U+FFFD.
+	const latin1 = `{"payment_proof":"P-1","city":"Montr` + "\xe9" + `al"}`
+	for name, tc := range map[string]struct {
+		id, tok, ct, reply string
+		want, wantCT       string
+	}{
+		"no label":             {"plain", tok, "", object, translated, "application/json"},
+		"Go's default":         {"plain", tok, "text/plain; charset=utf-8", object, translated, "text/plain; charset=utf-8"},
+		"PHP's default":        {"plain", tok, "text/html; charset=UTF-8", " \n" + object, translated, "text/html; charset=UTF-8"},
+		"a list, by its row":   {"list", list, "text/plain", `[{"code":"s1"}]`, `[{"sku":"s1"}]`, "text/plain"},
+		"a list without a row": {"plain", tok, "text/plain", `[{"payment_proof":"P-1"}]`, `[{"payment_proof":"P-1"}]`, "text/plain"},
+		"a byte order mark":    {"plain", tok, "application/json", "\xef\xbb\xbf" + object, translated, "application/json"},
+		"not UTF-8":            {"plain", tok, "text/plain; charset=iso-8859-1", latin1, latin1, "text/plain; charset=iso-8859-1"},
+		"not UTF-8, as JSON":   {"plain", tok, "application/json", latin1, latin1, "application/json"},
+		"HTML":                 {"plain", tok, "text/html", html, html, "text/html"},
+		"text like an object":  {"plain", tok, "text/plain", "{payment_proof}", "{payment_proof}", "text/plain"},
+		"more than one object": {"plain", tok, "text/plain", object + object, object + object, "text/plain"},
+	} {
+		ct, reply = tc.ct, tc.reply
+		r := call(t, ts, "POST", "/t/"+tc.id+"/a2b", tc.tok, `{}`)
+		if r.status != 200 || string(r.body) != tc.want || r.hdr.Get("Content-Type") != tc.wantCT {
+			t.Errorf("%s: got %d %q as %q, want %q as %q", name, r.status, r.body, r.hdr.Get("Content-Type"), tc.want, tc.wantCT)
+		}
+	}
+
+	// Being translated, it is also held to the account's strictness.
+	ct, reply = "", `{"paid_epoch":"soon"}`
+	if r := call(t, ts, "POST", "/t/strict/a2b", strict, `{}`); r.status != 502 || r.json(t)["code"] != "upstream_invalid" {
+		t.Errorf("strict: want 502 upstream_invalid, got %d %s", r.status, r.body)
+	}
+}
+
 func TestAPIDryRunValidation(t *testing.T) {
 	ts := newAPI(t)
 	mustCreate(t, ts, map[string]any{"id": "dry",
