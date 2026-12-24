@@ -141,7 +141,7 @@ Every shot below is the embedded console running the demo (`./demo/demo.ps1 -Min
 | `-state` | `xlate.state.json` | state file path |
 | `-admin-token` | *(env `XLATE_ADMIN_TOKEN`, else generated per run)* | control-plane credential; a pinned value must be 16-512 printable ASCII characters or startup fails |
 | `-log-size` | `500` | activity ring buffer entries |
-| `-max-body` | `2097152` | request/response body cap (bytes, min 1024) |
+| `-max-body` | `2097152` | request/response body cap (bytes, 1024 to 1073741824) |
 | `-tls-cert` / `-tls-key` | | serve HTTPS directly (both or neither) |
 | `-audit` | `xlate.audit.jsonl` | hash-chained audit trail (empty disables — not recommended) |
 | `-verify-audit FILE` | | verify a trail's hash chain and exit |
@@ -207,7 +207,7 @@ A side may send POST unless the account grants it more. Set `inbound_methods` on
 - A pair applies to a parameter of that name. With `{"a": "payment_id", "b": "payment_proof"}`, `?payment_id=1` from A reaches B as `?payment_proof=1`. A dotted name addresses the same nested field it does in a body (`customer.id` and `party.ref`), and a date transform converts the value. Swapped pairs, collisions and **drop unmapped** behave as they do for a body. An emptied container produces no parameter, so, unlike in a body, no container name crosses.
 - Values are strings. A repeated name (`id=1&id=2`) crosses as a list and is renamed whole; a transform needs a single value. A name with brackets (`filter[status]`) or an empty segment is not addressable by a pair, so it passes through unmapped, or is dropped under **drop unmapped**.
 - The destination's `target_url` may carry a query of its own (`https://b.example/api?key=...`). Translated parameters are appended after it, and it is sent byte for byte. A parameter with the name of one the target fixes, in any letter case, is refused with `400`: the target's value always wins, so a partner cannot replace a credential you put there.
-- Also refused with `400 validation_failed`: a body on GET or DELETE, a query over 8 KiB or 100 values, a malformed one (`%zz`, `;` as a separator), and `a=1&a.b=2`, where one name is both a value and the parent of another.
+- Also refused with `400 validation_failed`: a body on GET or DELETE, a query over 8 KiB or 100 values, a malformed one (`%zz`, `;` as a separator), a parameter name that is not valid UTF-8 (`%FF`), and `a=1&a.b=2`, where one name is both a value and the parent of another.
 - **Always strict.** A value that cannot be converted refuses the request with `422 transform_failed`, whatever `strict_transforms` says, and nothing is forwarded. A filter that fails to convert and travels on raw can be ignored by the destination, which widens what a GET returns or what a DELETE removes. The response leg follows the account's setting, as for every method.
 
 ```sh

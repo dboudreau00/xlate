@@ -48,6 +48,11 @@ func TestMisconfiguredFirstStartIsRefused(t *testing.T) {
 	if !strings.Contains(out, "placeholder") {
 		t.Errorf("example alert secret: %s", out)
 	}
+	for _, size := range []string{"1023", "1073741825", "9223372036854775807"} {
+		if out = runOnce(t, nil, append(own, "-max-body", size)...); !strings.Contains(out, "-max-body") {
+			t.Errorf("-max-body %s: %s", size, out)
+		}
+	}
 	missing := filepath.Join(dir, "missing.pem")
 	out = runOnce(t, nil, append(own, "-tls-cert", missing, "-tls-key", missing)...)
 	if !strings.Contains(out, "tls:") {

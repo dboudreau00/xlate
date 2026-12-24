@@ -344,6 +344,25 @@ func TestAdvOversizedHeadersAreRefused(t *testing.T) {
 	}
 }
 
+// A byte that is not UTF-8 is the engine's own name for a top-level array. A
+// parameter spelled that way was taken for one.
+func TestAdvQueryNameCannotSpellTheEnginesArray(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	mustCreate(t, ts, mtDoc("duo", a, b, mtAllMethods, mtAllMethods))
+	for _, q := range []string{"%FF=1", "%FF=1&plain=2", "%FF.x=1", "a%FFb=1"} {
+		for _, m := range []string{"GET", "DELETE"} {
+			r := call(t, ts, m, "/t/duo/a2b?"+q, mtAIn, nil)
+			if r.status != 400 || r.json(t)["code"] != "validation_failed" || r.fieldErrors(t)["query"] == "" {
+				t.Errorf("%s ?%s: want 400 on query, got %d %s", m, q, r.status, r.body)
+			}
+		}
+	}
+	if b.hits() != 0 {
+		t.Error("a refused query reached the destination")
+	}
+}
+
 // Ring entries carry discovery shapes; the ring is bounded, so the
 // memory they hold must be too.
 func TestAdvRingWithDiscoveryShapesStaysBounded(t *testing.T) {

@@ -65,6 +65,14 @@ func queryPayload(raw string) (map[string]any, error) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	for _, k := range keys {
+		// The engine names a top-level array with a byte that is not UTF-8,
+		// and counts on no input being able to spell it (see rootKey).
+		if !utf8.ValidString(k) {
+			ve.add("query", "has a parameter name that is not valid UTF-8")
+			return nil, ve
+		}
+	}
 
 	out := make(map[string]any, len(keys))
 	for _, k := range keys {

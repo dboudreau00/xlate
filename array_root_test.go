@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -447,6 +448,9 @@ func TestRootKeyCannotBeForged(t *testing.T) {
 		if err := validateDotPath(p); err == nil {
 			t.Errorf("path %q must not be saveable", p)
 		}
+	}
+	if _, err := queryPayload(url.QueryEscape(rootKey) + "=1"); err == nil {
+		t.Error("a query parameter must not be able to use the engine's name")
 	}
 	if ve := arrValidate(arrPair(rootKey+"[].x", "[].y")); len(ve) == 0 {
 		t.Error("a row naming the engine's array must be refused when saved")

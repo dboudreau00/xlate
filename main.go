@@ -28,6 +28,11 @@ import (
 
 const version = "0.5.1"
 
+// maxBodyCeiling is the most -max-body may be. A message is held in memory, so
+// a larger cap is a mistake, and near the top of int64 the limit on an answer
+// (one byte more) overflowed and every answer was relayed empty.
+const maxBodyCeiling = 1 << 30
+
 //go:embed web/admin.html
 var adminHTML []byte
 
@@ -84,8 +89,8 @@ func main() {
 	if *tripMode == "lock" && *tripLock <= 0 {
 		log.Fatalf("-trip-lock must be positive in mode lock (got %s)", *tripLock)
 	}
-	if *maxBody < 1024 {
-		log.Fatalf("-max-body must be at least 1024 bytes (got %d)", *maxBody)
+	if *maxBody < 1024 || *maxBody > maxBodyCeiling {
+		log.Fatalf("-max-body must be between 1024 and %d bytes (got %d)", int64(maxBodyCeiling), *maxBody)
 	}
 	if *logSize < 1 {
 		log.Fatalf("-log-size must be at least 1 (got %d)", *logSize)
