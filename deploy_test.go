@@ -68,6 +68,41 @@ func TestCheckWebhook(t *testing.T) {
 	}
 }
 
+// A save that fails is the server's fault and has to be findable. It used to
+// be a 400 quoting a path on the host, with nothing in the log.
+func TestStateWriteFailureIsAServerError(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	mustCreate(t, ts, map[string]any{"id": "kept"})
+	blockWrites(t, srv.store)
+	logs := captureLog(t)
+
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{"POST", "/api/admin/accounts", map[string]any{"id": "ghost"}},
+		{"PUT", "/api/admin/accounts/kept", map[string]any{"name": "changed"}},
+		{"DELETE", "/api/admin/accounts/kept", nil},
+		{"POST", "/api/admin/accounts/kept/rotate", map[string]any{"side": "a", "kind": "inbound"}},
+		{"POST", "/api/admin/accounts/kept/discover", map[string]any{"minutes": 5}},
+	} {
+		r := admin(t, ts, c.method, c.path, c.body)
+		if r.status != 500 || r.json(t)["code"] != "internal" {
+			t.Errorf("%s %s: want 500 internal, got %d %s", c.method, c.path, r.status, r.body)
+		}
+		if strings.Contains(string(r.body), "state.json") {
+			t.Errorf("%s %s: the response names a path on the host: %s", c.method, c.path, r.body)
+		}
+	}
+	if n := strings.Count(logs.String(), "STATE WRITE FAILED"); n != 5 {
+		t.Errorf("want 5 log lines, got %d:\n%s", n, logs.String())
+	}
+	if a, ok := srv.store.Get("kept"); !ok || a.Name != "kept" || a.DiscoverUntil != nil {
+		t.Errorf("a failed save changed the account: %+v", a)
+	}
+}
+
 // Opening discovery used to write back the whole account as loaded a moment
 // before, so a token rotated in between was live again.
 func TestDiscoverKeepsAConcurrentRotation(t *testing.T) {

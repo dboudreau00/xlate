@@ -1043,8 +1043,14 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		jsonError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, errAccountExists):
 		jsonErrorCode(w, http.StatusConflict, "already_exists", err.Error())
-	default:
+	case isRejection(err):
 		writeValidationError(w, err)
+	default:
+		// The document was fine and saving it failed: a full disk, a read-only
+		// mount, a directory xlate does not own. That is the server's fault, so
+		// not a 400, and the detail (a path) goes to the log, not the caller.
+		log.Printf("STATE WRITE FAILED: %v", err)
+		jsonError(w, http.StatusInternalServerError, "could not save the change; nothing was changed, see the server log")
 	}
 }
 

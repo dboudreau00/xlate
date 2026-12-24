@@ -13,6 +13,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 - **xlate refuses to start on the placeholder admin token or alert secret from `deploy/xlate.env.example`.** They are published and passed every other rule. If you run on them, set your own before you upgrade.
 - `-alert-webhook` must be an absolute `http(s)` URL, or startup fails. A URL without a scheme used to surface as `alert.failed` during the first real attack.
 - `discover_until` in an account document is ignored. The discovery window has its own route.
+- A change that could not be saved answers `500 internal` and is logged as `STATE WRITE FAILED`. It was a `400` that quoted a path on the host, and the server logged nothing.
 - Go 1.26.12 is pinned, in `go.mod` and in the Dockerfile's build image. It clears GO-2026-7049, GO-2026-7051 and GO-2026-7052 in net/http. (1.26.11 had cleared GO-2026-6859.)
 
 ### Fixed
