@@ -10,7 +10,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ### Changed
 
-- Go 1.26.11 is pinned, in `go.mod` and in the Dockerfile's build image. It clears GO-2026-6859 in net/http, which govulncheck reported on 1.26.10.
+- Go 1.26.12 is pinned, in `go.mod` and in the Dockerfile's build image. It clears GO-2026-7049, GO-2026-7051 and GO-2026-7052 in net/http. (1.26.11 had cleared GO-2026-6859.)
 
 ## [0.5.0] - 2026-11-02
 
