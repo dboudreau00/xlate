@@ -7,6 +7,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 ### Added
 
 - Field maps can address a body that is itself a JSON array. A path that starts with `[]` (`[].sku`) maps the elements, in a POST, PUT or PATCH body and in any answer. It applies only where a row addresses the top level: without one, a bare request body is still `400 bad_json` and a bare answer is still relayed raw.
+- [DEPLOYMENT.md](DEPLOYMENT.md): a full guide from an empty server to TLS, the first integration, alerts, backups, audit-trail rotation, upgrades, rollback and troubleshooting.
 
 ### Changed
 
@@ -29,6 +30,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 - A trail whose last record had lost its newline stopped verifying after the next start. The newline is put back.
 - `-verify-audit` accepted extra text or unknown fields on a record's line.
 - Field discovery offered names that contain a dot, or were shortened for display, as mappable. No row could match them.
+- The documented Docker command generated an admin token without showing it, and the systemd steps never installed the unit.
 
 ## [0.5.0] - 2026-11-02
 

@@ -453,7 +453,7 @@ curl -s -X POST $XL/api/admin/accounts/acme/rotate \
 {"token":"xk_new…","side":"a","kind":"inbound"}
 ```
 
-The old token stops working immediately. The audit trail records *which slot* rotated, never the value.
+The old token stops working immediately, so if you ran that, run the `export ATOK=` line from step 2 again. The audit trail records *which slot* rotated, never the value.
 
 ## 10. Watch the tripwire fire
 
@@ -567,7 +567,7 @@ Rejections are also written to the audit trail as `account.rejected` with the of
 
 ## Going to production
 
-Before you point anything real at this:
+[DEPLOYMENT.md](DEPLOYMENT.md) is the full guide, from an empty server to upgrades and restores. The short version, before you point anything real at this:
 
 - **Pin the admin token** (`XLATE_ADMIN_TOKEN`) and put xlate behind TLS — either `-tls-cert`/`-tls-key` or a terminating proxy. Tokens are bearer credentials in plaintext on the wire otherwise.
 - **The state file contains credentials in plaintext.** It's written `0600`; keep it on a disk you control and out of version control (the shipped `.gitignore` already excludes it).

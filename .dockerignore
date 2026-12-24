@@ -5,6 +5,7 @@
 *.state.json
 *.state.json.tmp
 *.audit.jsonl
+*.env
 *.zip
 *.exe
 xlate
