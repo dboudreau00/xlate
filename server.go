@@ -55,10 +55,12 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 0, // governed by per-request context
-		MaxIdleConns:          100,
 		// An account sends everything to one host, and net/http keeps only two
 		// idle connections per host unless told otherwise: past two requests in
-		// flight nearly every one would pay for a new connection.
+		// flight nearly every one would pay for a new connection. There is no
+		// cap across all hosts, because with several busy destinations that
+		// would be the lower one and bring the reconnecting back.
+		MaxIdleConns:        0,
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
 		ForceAttemptHTTP2:   true,
