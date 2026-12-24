@@ -208,15 +208,50 @@ func (s *SchemaStore) Report(account string, dir Direction) DiscoveryReport {
 
 // Forget drops everything recorded for an account, in both directions.
 // Called when discovery is switched off and when an account is deleted.
-func (s *SchemaStore) Forget(account string) {
+// It reports whether there was anything to drop.
+func (s *SchemaStore) Forget(account string) bool {
 	if s == nil {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	had := false
 	for _, dir := range []Direction{AtoB, BtoA} {
+		if _, ok := s.m[schemaKey(account, dir)]; ok {
+			had = true
+		}
 		delete(s.m, schemaKey(account, dir))
 	}
+	return had
+}
+
+// Has reports whether anything is held for an account.
+func (s *SchemaStore) Has(account string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, a := s.m[schemaKey(account, AtoB)]
+	_, b := s.m[schemaKey(account, BtoA)]
+	return a || b
+}
+
+// Accounts lists the accounts something is held for.
+func (s *SchemaStore) Accounts() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for k := range s.m {
+		// An account id cannot contain the separator.
+		if id, _, _ := strings.Cut(k, "|"); !containsString(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // walkShape emits (path, jsonType, mappable) for every addressable

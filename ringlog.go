@@ -34,6 +34,9 @@ type LogEntry struct {
 	// discovery window. Shape only — never a value — and only ever in
 	// this in-memory ring, never on the durable audit trail.
 	Fields []string `json:"fields,omitempty"`
+	// shapeGen is the ring's forget count from before Fields was taken; see
+	// Ring.Add.
+	shapeGen uint64
 }
 
 // Ring is a fixed-size circular log. Overwrites oldest when full.
@@ -43,6 +46,7 @@ type Ring struct {
 	head  int // next write position
 	count int
 	seq   int64
+	gen   uint64 // how often DropFields has run
 }
 
 func NewRing(n int) *Ring {
@@ -55,6 +59,12 @@ func NewRing(n int) *Ring {
 func (r *Ring) Add(e LogEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// An entry is added when its request ends, which can be minutes after its
+	// shapes were taken. If shapes were forgotten in between, these may be
+	// the ones, and they must not come back.
+	if e.shapeGen != r.gen {
+		e.Fields = nil
+	}
 	r.seq++
 	e.Seq = r.seq
 	r.buf[r.head] = e
@@ -62,6 +72,27 @@ func (r *Ring) Add(e LogEntry) {
 	if r.count < len(r.buf) {
 		r.count++
 	}
+}
+
+// DropFields takes the discovery shapes off an account's entries. They are the
+// second place an observation is held, so forgetting the observations has to
+// clear them here as well.
+func (r *Ring) DropFields(account string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gen++
+	for i := range r.buf {
+		if r.buf[i].Account == account {
+			r.buf[i].Fields = nil
+		}
+	}
+}
+
+// Gen is the forget count a request notes before it takes shapes.
+func (r *Ring) Gen() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gen
 }
 
 // List returns entries newest-first, optionally filtered by account.

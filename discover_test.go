@@ -182,27 +182,189 @@ func TestDiscoveryIsOffByDefault(t *testing.T) {
 	}
 }
 
+// setWindow stores a discovery window directly: the route only takes whole
+// minutes from now, and a PUT ignores the field.
+func setWindow(t *testing.T, srv *Server, id string, fromNow time.Duration) {
+	t.Helper()
+	until := time.Now().UTC().Add(fromNow)
+	if _, err := srv.store.SetDiscoverUntil(id, &until); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDiscoveryExpires(t *testing.T) {
-	ts := newAPI(t)
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
 	acct := mustCreate(t, ts, map[string]any{"id": "expiring", "enabled": true})
 	tok := sideToken(acct, "a")
 
-	// Set a window that has already elapsed by writing the field directly.
-	stored := admin(t, ts, "GET", "/api/admin/accounts/expiring", nil).json(t)
-	stored["discover_until"] = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
-	delete(stored, "created_at")
-	delete(stored, "updated_at")
-	if r := admin(t, ts, "PUT", "/api/admin/accounts/expiring", stored); r.status != 200 {
-		t.Fatalf("PUT: %d %s", r.status, r.body)
+	setWindow(t, srv, "expiring", time.Minute)
+	call(t, ts, "POST", "/t/expiring/a2b", tok, `{"in_time":"x"}`)
+	if n := srv.schemas.Report("expiring", AtoB).Requests; n != 1 {
+		t.Fatalf("setup: an open window recorded %d requests", n)
 	}
 
+	setWindow(t, srv, "expiring", -time.Millisecond)
 	call(t, ts, "POST", "/t/expiring/a2b", tok, `{"after_expiry":"x"}`)
-	report := admin(t, ts, "GET", "/api/admin/accounts/expiring/discover", nil)
-	if report.json(t)["active"] != false {
+	// Read from the store. The request records nothing, and it takes what the
+	// expired window left with it.
+	if n := srv.schemas.Report("expiring", AtoB).Requests; n != 0 {
+		t.Errorf("after the window expired the store holds %d requests", n)
+	}
+	if e := srv.logs.List("expiring", 1)[0]; len(e.Fields) != 0 {
+		t.Errorf("the activity entry carries a shape after the window expired: %v", e.Fields)
+	}
+	if discoverReport(t, ts, "expiring")["active"] != false {
 		t.Error("an elapsed window should not be active")
 	}
-	if strings.Contains(string(report.body), "after_expiry") {
-		t.Error("shape recorded after the window expired")
+}
+
+// Closing the window forgets what it learned, and so must letting it run out:
+// that is how most windows end.
+// The activity log holds a copy of each request's shapes. Forgetting the
+// observations and leaving those would keep the partner's field names on show.
+func TestForgettingObservationsClearsTheActivityRows(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	acct := mustCreate(t, ts, map[string]any{"id": "x"})
+	other := mustCreate(t, ts, map[string]any{"id": "other"})
+	discoverOn(t, ts, "other", 30)
+	call(t, ts, "POST", "/t/other/a2b", sideToken(other, "a"), `{"kept_field":"v"}`)
+	logged := func(field string) bool {
+		t.Helper()
+		return strings.Contains(string(admin(t, ts, "GET", "/api/admin/logs", nil).body), field)
+	}
+	for name, forget := range map[string]func(){
+		"closed":  func() { discoverOn(t, ts, "x", 0) },
+		"cleared": func() { admin(t, ts, "DELETE", "/api/admin/accounts/x/discover", nil) },
+		"ran out": func() { setWindow(t, srv, "x", -time.Millisecond); discoverReport(t, ts, "x") },
+	} {
+		discoverOn(t, ts, "x", 30)
+		call(t, ts, "POST", "/t/x/a2b", sideToken(acct, "a"), `{"shown_field":"v"}`)
+		if !logged("shown_field") {
+			t.Fatalf("%s: setup: the activity row has no shape", name)
+		}
+		forget()
+		if logged("shown_field") {
+			t.Errorf("%s: the activity log still shows the shape", name)
+		}
+	}
+	if !logged("kept_field") {
+		t.Error("another account's open window lost its shapes")
+	}
+}
+
+// An entry reaches the activity log when its request ends, and a destination
+// may hold one for minutes. One that was on its way when the shapes were
+// forgotten must not put them back.
+func TestShapesDoNotComeBackWithARequestInFlight(t *testing.T) {
+	arrived, release := make(chan struct{}), make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer up.Close()
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	for id, forget := range map[string]func(id string){
+		"closed":  func(id string) { discoverOn(t, ts, id, 0) },
+		"cleared": func(id string) { admin(t, ts, "DELETE", "/api/admin/accounts/"+id+"/discover", nil) },
+		"deleted": func(id string) { admin(t, ts, "DELETE", "/api/admin/accounts/"+id, nil) },
+		"ran-out": func(id string) { setWindow(t, srv, id, -time.Millisecond); discoverReport(t, ts, id) },
+	} {
+		acct := mustCreate(t, ts, map[string]any{"id": id, "b": map[string]any{"target_url": up.URL}})
+		discoverOn(t, ts, id, 30)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req, _ := http.NewRequest("POST", ts.URL+"/t/"+id+"/a2b", strings.NewReader(`{"late_field":"v"}`))
+			req.Header.Set("Authorization", "Bearer "+sideToken(acct, "a"))
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				resp.Body.Close()
+			}
+		}()
+		<-arrived
+		forget(id)
+		release <- struct{}{}
+		<-done
+		rows := srv.logs.List(id, 10)
+		if len(rows) == 0 {
+			t.Fatalf("%s: setup: the request left no activity row", id)
+		}
+		for _, e := range rows {
+			if len(e.Fields) > 0 {
+				t.Errorf("%s: the request that finished afterwards put its shapes back: %v", id, e.Fields)
+			}
+		}
+	}
+}
+
+// Nothing happens at the moment a window runs out, and nobody may read the
+// account's discovery status for a long time. The next request to it, or the
+// next read of the activity log, does the forgetting.
+func TestExpiredWindowIsForgottenWithoutAStatusRead(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	shapes := func(id string) (n int) {
+		for _, e := range srv.logs.List(id, 50) {
+			n += len(e.Fields)
+		}
+		return n
+	}
+	for _, id := range []string{"by-request", "by-log-read"} {
+		acct := mustCreate(t, ts, map[string]any{"id": id})
+		setWindow(t, srv, id, time.Minute)
+		call(t, ts, "POST", "/t/"+id+"/a2b", sideToken(acct, "a"), `{"seen_field":"v"}`)
+		if shapes(id) == 0 || !srv.schemas.Has(id) {
+			t.Fatalf("%s: setup: nothing was recorded", id)
+		}
+		setWindow(t, srv, id, -time.Millisecond)
+		if id == "by-request" {
+			call(t, ts, "POST", "/t/"+id+"/a2b", sideToken(acct, "a"), `{"seen_field":"v"}`)
+		} else if strings.Contains(string(admin(t, ts, "GET", "/api/admin/logs", nil).body), "seen_field") {
+			t.Errorf("%s: the activity log still serves the shape", id)
+		}
+		if n := shapes(id); n != 0 || srv.schemas.Has(id) {
+			t.Errorf("%s: still held after the window ran out: %d shapes on activity rows, observations kept: %v", id, n, srv.schemas.Has(id))
+		}
+	}
+}
+
+func TestDiscoveryForgetsWhenTheWindowRunsOut(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	acct := mustCreate(t, ts, map[string]any{"id": "x"})
+	learn := func() {
+		t.Helper()
+		setWindow(t, srv, "x", time.Minute)
+		call(t, ts, "POST", "/t/x/a2b", sideToken(acct, "a"), `{"learned_field":"v"}`)
+		if got := paths(t, discoverReport(t, ts, "x"), "a2b"); got["learned_field"] == "" {
+			t.Fatalf("setup: field was not learned: %v", got)
+		}
+	}
+
+	learn()
+	setWindow(t, srv, "x", -time.Millisecond)
+	if r := admin(t, ts, "GET", "/api/admin/accounts/x/discover", nil); strings.Contains(string(r.body), "learned_field") {
+		t.Errorf("still listed after the window ran out: %s", r.body)
+	}
+	if n := srv.schemas.Report("x", AtoB).Requests; n != 0 {
+		t.Error("still in memory after the expiry was noticed")
+	}
+
+	// Nobody looks between the two windows.
+	learn()
+	setWindow(t, srv, "x", -time.Millisecond)
+	if rep := discoverOn(t, ts, "x", 30); len(paths(t, rep, "a2b")) != 0 {
+		t.Errorf("a new window opened with what the last one learned: %v", rep["a2b"])
+	}
+
+	// Extending a window that is still open loses nothing.
+	learn()
+	if rep := discoverOn(t, ts, "x", 60); paths(t, rep, "a2b")["learned_field"] == "" {
+		t.Errorf("extending the window dropped what it had learned: %v", rep["a2b"])
 	}
 }
 

@@ -314,7 +314,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $XL/api/admin/accounts \
 
 It prints `201`. Drop `-o /dev/null` to read the reason if it does not.
 
-**2. If you do not know their fields yet, let them show you.** Open the account, press **Start · 60 min** on the **Field discovery** card, and ask the partner to send one request. Paths and types are recorded, never values, and the window closes by itself after an hour.
+**2. If you do not know their fields yet, let them show you.** Open the account, press **Start · 60 min** on the **Field discovery** card, and ask the partner to send one request. Paths and types are recorded, never values. The window closes by itself after an hour and forgets what it recorded, so add the pairs you need before then.
 
 [![Field discovery](docs/screenshots/05-discovery-contoso.png)](docs/screenshots/05-discovery-contoso.png)
 

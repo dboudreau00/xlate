@@ -220,8 +220,9 @@ func TestAdvDeleteDuringDiscovery(t *testing.T) {
 // The window is stored on the account, so it must survive the same
 // validation as any other field when written through the normal PUT.
 func TestAdvDiscoverUntilCannotBeSmuggledPastValidation(t *testing.T) {
-	ts := newAPI(t)
-	mustCreate(t, ts, map[string]any{"id": "smuggle"})
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	acct := mustCreate(t, ts, map[string]any{"id": "smuggle"})
 
 	for _, when := range []string{
 		time.Now().UTC().Add(365 * 24 * time.Hour).Format(time.RFC3339),
@@ -232,10 +233,19 @@ func TestAdvDiscoverUntilCannotBeSmuggledPastValidation(t *testing.T) {
 			t.Errorf("window %s: want 400, got %d: %s", when, r.status, r.body)
 		}
 	}
-	// A past timestamp is harmless: it simply reads as inactive.
-	past := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
-	if r := admin(t, ts, "PUT", "/api/admin/accounts/smuggle", map[string]any{"discover_until": past}); r.status != 200 {
+	// A past timestamp in a document is accepted and ignored.
+	past := time.Now().UTC().Add(-time.Second)
+	if r := admin(t, ts, "PUT", "/api/admin/accounts/smuggle", map[string]any{"discover_until": past.Format(time.RFC3339)}); r.status != 200 {
 		t.Errorf("a past window should be accepted, got %d: %s", r.status, r.body)
+	}
+	// Stored, which only the discovery route can do, it reads as inactive and
+	// records nothing.
+	if _, err := srv.store.SetDiscoverUntil("smuggle", &past); err != nil {
+		t.Fatal(err)
+	}
+	call(t, ts, "POST", "/t/smuggle/a2b", sideToken(acct, "a"), `{"too_late":"x"}`)
+	if n := srv.schemas.Report("smuggle", AtoB).Requests; n != 0 {
+		t.Errorf("a past window recorded %d requests", n)
 	}
 	if r := admin(t, ts, "GET", "/api/admin/accounts/smuggle/discover", nil); r.json(t)["active"] != false {
 		t.Error("a past window should not be active")

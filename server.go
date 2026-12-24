@@ -437,7 +437,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// vocabulary from the requests they send while the account is still
 	// half-wired. Paths and types only; never a value.
 	if acct.discovering() {
+		entry.shapeGen = s.logs.Gen()
 		entry.Fields = s.schemas.Observe(acct.ID, dir, payload)
+	} else if acct.DiscoverUntil != nil && s.schemas.Has(acct.ID) {
+		// The window ran out since the last request. Nobody may read the
+		// status for a long time, so this request does the forgetting.
+		s.forgetShapes(acct.ID)
 	}
 
 	// Checked after decoding so an unwired account still yields its
@@ -796,7 +801,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	s.trip.Reset(id)
 	s.limiter.Forget(id)
-	s.schemas.Forget(id)
+	s.forgetShapes(id)
 	s.stats.Forget(id)
 	s.auditEmit("admin", "account.delete", map[string]any{"account": id})
 	w.WriteHeader(http.StatusNoContent)
@@ -834,6 +839,24 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"token": tok, "side": in.Side, "kind": in.Kind})
 }
 
+// forgetShapes drops what discovery learned about an account: the observations
+// and the copies of them on its activity rows.
+func (s *Server) forgetShapes(id string) {
+	if s.schemas.Forget(id) {
+		s.logs.DropFields(id)
+	}
+}
+
+// forgetExpiredShapes does it for every account whose window has run out.
+// Nothing happens at that moment, so whatever next shows shapes checks first.
+func (s *Server) forgetExpiredShapes() {
+	for _, id := range s.schemas.Accounts() {
+		if acct, ok := s.store.Get(id); !ok || !acct.discovering() {
+			s.forgetShapes(id)
+		}
+	}
+}
+
 // handleDiscoverStatus returns what has been learned about a partner's
 // vocabulary, per direction, plus starter mapping rows.
 func (s *Server) handleDiscoverStatus(w http.ResponseWriter, r *http.Request) {
@@ -841,6 +864,11 @@ func (s *Server) handleDiscoverStatus(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		jsonError(w, http.StatusNotFound, "account not found")
 		return
+	}
+	// A window that ran out by itself takes its observations with it, as one
+	// that is closed does.
+	if !acct.discovering() {
+		s.forgetShapes(acct.ID)
 	}
 	a2b := s.schemas.Report(acct.ID, AtoB)
 	b2a := s.schemas.Report(acct.ID, BtoA)
@@ -883,6 +911,11 @@ func (s *Server) handleDiscoverSet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
+	// Extending an open window keeps what it learned. A new one starts empty,
+	// even if nobody has looked since the last one ran out.
+	if acct, ok := s.store.Get(id); ok && !acct.discovering() {
+		s.forgetShapes(id)
+	}
 	var until *time.Time
 	if *in.Minutes > 0 {
 		u := time.Now().UTC().Add(time.Duration(*in.Minutes) * time.Minute)
@@ -894,7 +927,7 @@ func (s *Server) handleDiscoverSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if *in.Minutes == 0 {
-		s.schemas.Forget(id)
+		s.forgetShapes(id)
 	}
 	// Discovery changes what the gateway retains about partner traffic,
 	// so opening and closing the window is itself an audited event.
@@ -911,7 +944,7 @@ func (s *Server) handleDiscoverReset(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "account not found")
 		return
 	}
-	s.schemas.Forget(id)
+	s.forgetShapes(id)
 	s.auditEmit("admin", "account.discover_reset", map[string]any{"account": id})
 	s.handleDiscoverStatus(w, r)
 }
@@ -991,6 +1024,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
+	s.forgetExpiredShapes()
 	entries := s.logs.List(r.URL.Query().Get("account"), limit)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }

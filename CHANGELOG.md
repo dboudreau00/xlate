@@ -15,6 +15,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 - The activity log kept the account id and direction of every request as sent, before authentication. 200 requests with long ids held 169 MB. Both are cut short now.
 - A client that stopped reading a response held its connection and handler for ever, and needed no credential to do it. It is cut off after 60 seconds, over HTTP/1.1 and HTTP/2.
 - Connections are reused with several busy destinations too. A limit of 100 idle connections across all of them brought back the reconnecting that 0.5.1 fixed for one.
+- What field discovery recorded is forgotten when the window runs out, not only when it is closed. It stayed listed until then. The copies on the account's activity rows go at the same moment. They used to stay until newer requests pushed them out, and a request that finished later put them back.
 
 ## [0.5.1] - 2026-12-24
 

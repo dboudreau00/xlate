@@ -375,7 +375,7 @@ curl localhost:8080/api/admin/accounts/contoso/discover -H "Authorization: Beare
 {"path": "lineItems[].sku",    "types": ["string"], "count": 1, "mappable": true}
 ```
 
-The response also carries `suggest`, a set of starter mapping rows built from the mappable paths. Shapes appear on the activity log entry too.
+The response also carries `suggest`, a set of starter mapping rows built from the mappable paths. Shapes appear on the activity log entry too, until the window ends.
 
 In the console, the account editor has a **Field discovery** card: start or stop the window, see every observed path with its type and how often it arrived, and click **Add pair** to drop one straight into the field map with the other side left blank to fill in. Paths a map cannot address (containers, collapsed identifier maps, arrays themselves, and names that contain a dot) are listed but marked *not mappable*.
 
@@ -384,7 +384,7 @@ Arrays are walked, because a map can address their elements: the fields of an ar
 It records **paths and types, never values**. That distinction is the whole design: field names are schema, field values are the payment identifiers and PII this gateway exists to pass through without reading. *Bodies are never captured* stays true. Three further guards, because the input is partner-controlled:
 
 - **Off by default and time-boxed** (24 h ceiling). It expires on its own, so nobody leaves it on and forgets.
-- **In memory only.** Observations never reach the audit trail or the state file, so they cannot outlive the process or land in a backup. Closing the window forgets them.
+- **In memory only.** Observations never reach the audit trail or the state file, so they cannot outlive the process or land in a backup. They end with the window, whether you close it or it runs out, so read them while it is open.
 - **Identifier-keyed objects are collapsed, not enumerated.** JSON like `{"balances":{"cust-91@example.com":…}}` puts data in the key position; an object with more than 64 sibling keys is recorded as `balances.{*}` instead. That threshold is a heuristic and the trade-off is real — set it lower and ordinary wide records (40-field payment objects are common) collapse to nothing useful. The residual case is covered by the other two guards.
 
 The `no_target` check runs *after* decoding so an unwired account still yields its schema: a request you cannot forward is still one you can learn field names from. Opening and closing the window is audited (`account.discover`).
