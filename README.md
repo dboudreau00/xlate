@@ -567,7 +567,7 @@ Flat `package main` on purpose at this size: `translate.go` (pure engine), `tran
 ## Testing
 
 ```sh
-make check    # gofmt + vet + race tests + end-to-end   (what CI gates on)
+make check    # gofmt + vet + race tests + end-to-end + tutorial replay (what CI gates on)
 make test     # unit, validation and regression tests
 make e2e      # builds the binary and drives it as a subprocess
 make cover    # coverage summary

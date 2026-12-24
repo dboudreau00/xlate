@@ -182,6 +182,32 @@ func TestStateFileIsOwnerOnly(t *testing.T) {
 	}
 }
 
+// The trail names accounts, addresses and every change, so it is kept from
+// other users as the state file is.
+func TestAuditTrailIsOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits are not modelled on windows")
+	}
+	p := filepath.Join(t.TempDir(), "trail.jsonl")
+	logs := captureLog(t)
+	a, err := OpenAudit(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	// Created that way, not created looser and then tightened.
+	if out := logs.String(); out != "" {
+		t.Errorf("a new trail needed its mode changed: %s", out)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Errorf("audit trail perms: want 0600, got %o", perm)
+	}
+}
+
 // A file put back from a backup has the copy's mode, and stayed readable by
 // other users: the state file until the next save, the trail for good.
 func TestLooseFileModesAreTightenedOnOpen(t *testing.T) {

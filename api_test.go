@@ -598,6 +598,47 @@ func TestAPIIngestValidation(t *testing.T) {
 	})
 }
 
+// Each side has its own token, and it opens that side's direction only.
+func TestAPIOtherSidesTokenIsRefused(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	mustCreate(t, ts, mtDoc("duo", a, b, nil, nil))
+	for _, tc := range []struct{ dir, wrong, right string }{
+		{"a2b", mtBIn, mtAIn},
+		{"b2a", mtAIn, mtBIn},
+	} {
+		r := call(t, ts, "POST", "/t/duo/"+tc.dir, tc.wrong, `{}`)
+		if r.status != 401 || r.json(t)["code"] != "auth_invalid" {
+			t.Errorf("%s with the other side's token: want 401 auth_invalid, got %d %s", tc.dir, r.status, r.body)
+		}
+		if n := a.hits() + b.hits(); n != 0 {
+			t.Fatalf("%s: a refused request was forwarded", tc.dir)
+		}
+	}
+	for dir, tok := range map[string]string{"a2b": mtAIn, "b2a": mtBIn} {
+		if r := call(t, ts, "POST", "/t/duo/"+dir, tok, `{}`); r.status != 200 {
+			t.Errorf("%s with its own token: want 200, got %d %s", dir, r.status, r.body)
+		}
+	}
+}
+
+func TestAPIDisabledAccountForwardsNothing(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	doc := mtDoc("duo", a, b, nil, nil)
+	doc["enabled"] = false
+	mustCreate(t, ts, doc)
+	for dir, tok := range map[string]string{"a2b": mtAIn, "b2a": mtBIn} {
+		r := call(t, ts, "POST", "/t/duo/"+dir, tok, `{}`)
+		if r.status != 403 || r.json(t)["code"] != "account_disabled" {
+			t.Errorf("%s: want 403 account_disabled, got %d %s", dir, r.status, r.body)
+		}
+	}
+	if n := a.hits() + b.hits(); n != 0 {
+		t.Errorf("a disabled account forwarded %d requests", n)
+	}
+}
+
 // What an answer is called does not decide whether it is translated: a
 // framework's default label, or none, let one through in the destination's own
 // field names.

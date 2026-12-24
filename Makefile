@@ -20,6 +20,8 @@ fmt-check:
 
 vet:
 	$(GO) vet ./...
+	$(GO) vet -tags e2e ./...
+	$(GO) vet -tags tutorial ./...
 
 # staticcheck is not vendored; install with
 #   go install honnef.co/go/tools/cmd/staticcheck@latest
@@ -47,7 +49,7 @@ bench:
 # Replays TUTORIAL.md against a real server and prints the actual
 # responses, so the documented output cannot drift from reality.
 docs-check:
-	$(GO) test -tags tutorial -run TestTutorialTranscript -v ./...
+	$(GO) test -tags tutorial -run TestTutorialTranscript -count=1 -v ./...
 
 # Sustained throughput and latency spread at several concurrency levels.
 load:
@@ -73,7 +75,7 @@ vuln:
 	govulncheck ./...
 
 # The gate CI runs.
-check: fmt-check vet test-race e2e
+check: fmt-check vet test-race e2e docs-check
 
 clean:
 	rm -f $(BIN) $(BIN).exe cover.out

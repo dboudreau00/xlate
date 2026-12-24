@@ -732,6 +732,12 @@ func TestDataPlaneErrorEnvelope(t *testing.T) {
 			t.Errorf("missing WWW-Authenticate, got %q", hdr.Get("WWW-Authenticate"))
 		}
 	})
+	t.Run("401 auth_invalid with the other side's token", func(t *testing.T) {
+		st, _, body := do(t, "POST", in.base+"/t/errs/a2b", inboundToken(acct, "b"), map[string]any{"x": 1}, nil)
+		check(t, st, 401, body, "auth_invalid")
+		st, _, body = do(t, "POST", in.base+"/t/errs/b2a", tok, map[string]any{"y": 1}, nil)
+		check(t, st, 401, body, "auth_invalid")
+	})
 	t.Run("404 not_found", func(t *testing.T) {
 		st, _, body := do(t, "POST", in.base+"/t/nosuch/a2b", tok, map[string]any{"x": 1}, nil)
 		check(t, st, 404, body, "not_found")

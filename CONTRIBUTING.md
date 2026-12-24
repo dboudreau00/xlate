@@ -7,14 +7,14 @@ Issues and pull requests are welcome. xlate is a small gateway with a narrow job
 The Go toolchain version is pinned in `go.mod`. The Makefile uses POSIX shell syntax, so on Windows run it from Git Bash or WSL, or run the commands by hand.
 
 ```sh
-make check       # gofmt, vet, race tests and end-to-end: what CI gates on
+make check       # gofmt, vet, race tests, end-to-end and the tutorial: what CI gates on
 make test        # unit, validation and regression tests
 make lint        # staticcheck
 make vuln        # govulncheck
 make docs-check  # replays TUTORIAL.md against a real server
 ```
 
-By hand: `gofmt -l .` must print nothing, then `go vet ./...`, `go test -race -count=1 ./...` and `go test -tags e2e -count=1 -timeout 10m ./...`.
+By hand: `gofmt -l .` must print nothing, then `go vet ./...` (and again with `-tags e2e` and `-tags tutorial`), `go test -race -count=1 ./...`, `go test -tags e2e -count=1 -timeout 10m ./...` and `go test -tags tutorial -run TestTutorialTranscript -count=1 ./...`.
 
 ## What a change needs
 
