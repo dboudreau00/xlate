@@ -499,7 +499,7 @@ The new file starts a new chain. To check an archive, `gunzip` a copy and run th
 
 Verify on a schedule, not only when you suspect something. The command exits non-zero on failure, so a cron job is enough. It takes about 12 seconds for a million records. On a busy gateway it can catch the last line half written and call it torn. Run it again before you worry.
 
-Someone with write access to the server could rebuild the chain. If that matters to you, ship the file to another machine as it is written, with any log shipper, and compare tails.
+Someone with write access to the server could rebuild the chain. If that matters to you, ship the file to another machine as it is written, with any log shipper, and compare tails. Run the shipper as root or as `xlate`: xlate sets the file back to mode `0600` at every start.
 
 ## 11. Upgrade and roll back
 

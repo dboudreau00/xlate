@@ -751,9 +751,17 @@ func TestAPIAdminAuthGuardsEveryControlRoute(t *testing.T) {
 		if r.status != 401 {
 			t.Errorf("%s %s: want 401 without a token, got %d", tc.method, tc.path, r.status)
 		}
+		if cc := r.hdr.Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("%s %s: 401 with Cache-Control %q, want no-store", tc.method, tc.path, cc)
+		}
 		r = call(t, ts, tc.method, tc.path, "wrong-token", nil)
 		if r.status != 401 {
 			t.Errorf("%s %s: want 401 with a bad token, got %d", tc.method, tc.path, r.status)
+		}
+		// With the token, whatever the outcome: these carry every credential.
+		r = admin(t, ts, tc.method, tc.path, nil)
+		if cc := r.hdr.Get("Cache-Control"); r.status == 401 || cc != "no-store" {
+			t.Errorf("%s %s: %d with Cache-Control %q, want no-store", tc.method, tc.path, r.status, cc)
 		}
 	}
 }

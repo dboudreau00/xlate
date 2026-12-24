@@ -182,6 +182,64 @@ func TestStateFileIsOwnerOnly(t *testing.T) {
 	}
 }
 
+// A file put back from a backup has the copy's mode, and stayed readable by
+// other users: the state file until the next save, the trail for good.
+func TestLooseFileModesAreTightenedOnOpen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits are not modelled on windows")
+	}
+	dir := t.TempDir()
+	state, trail := filepath.Join(dir, "state.json"), filepath.Join(dir, "trail.jsonl")
+	open := func() string {
+		t.Helper()
+		logs := captureLog(t)
+		if _, err := OpenStore(state); err != nil {
+			t.Fatal(err)
+		}
+		a, err := OpenAudit(trail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = a.Close()
+		return logs.String()
+	}
+	for _, mode := range []os.FileMode{0o644, 0o640, 0o602} {
+		for p, body := range map[string]string{state: `{"version":1,"accounts":[]}`, trail: ""} {
+			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out := open()
+		for _, p := range []string{state, trail} {
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := fi.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%s restored as %o: want 0600 after opening, got %o", filepath.Base(p), mode, perm)
+			}
+			if n := strings.Count(out, p); n != 1 {
+				t.Errorf("%s restored as %o: want one log line about it, got %d:\n%s", filepath.Base(p), mode, n, out)
+			}
+		}
+	}
+	if out := open(); out != "" {
+		t.Errorf("files that are 0600 already need no line, got:\n%s", out)
+	}
+	// Only files of its own: a device named as the trail is left as it is.
+	before, err := os.Stat(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerOnly(os.DevNull)
+	if after, err := os.Stat(os.DevNull); err != nil || after.Mode() != before.Mode() {
+		t.Errorf("the mode of %s changed from %v to %v", os.DevNull, before.Mode(), after.Mode())
+	}
+}
+
 // A corrupt state file must stop the process rather than silently start
 // with no accounts and begin refusing live traffic.
 func TestOpenStoreRejectsCorruptState(t *testing.T) {

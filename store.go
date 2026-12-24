@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -179,10 +181,30 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	ownerOnly(path)
 	if err := json.Unmarshal(b, &s.state); err != nil {
 		return nil, fmt.Errorf("parse state %s: %w", path, err)
 	}
 	return s, nil
+}
+
+// ownerOnly takes away the access that group and others have to a file xlate
+// keeps. Both files are created 0600, but one put back from a backup has
+// whatever mode the copy had, and nothing else would ever change the trail's.
+// Only regular files: -audit may name a device. Windows has no such bits.
+func ownerOnly(path string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 == 0 {
+		return
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		log.Printf("WARNING: %s has mode %04o and could not be set to 0600, so other users may be able to read it: %v", path, fi.Mode().Perm(), err)
+		return
+	}
+	log.Printf("%s had mode %04o, now set to 0600", path, fi.Mode().Perm())
 }
 
 // persistLocked writes the state durably: temp file, fsync, rename,

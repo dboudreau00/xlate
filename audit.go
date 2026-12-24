@@ -47,7 +47,8 @@ func criticalEvent(event string) bool {
 		strings.HasPrefix(event, "server."),
 		event == "ingest.denied",
 		event == "ingest.blocked",
-		event == "admin.denied":
+		event == "admin.denied",
+		event == "admin.access":
 		return true
 	}
 	return false
@@ -98,6 +99,7 @@ func OpenAudit(path string) (*AuditLog, error) {
 	if err != nil {
 		return nil, err
 	}
+	ownerOnly(path)
 	a := &AuditLog{f: f, prev: genesisHash}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)

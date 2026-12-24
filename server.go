@@ -44,6 +44,11 @@ type Server struct {
 	adminDeniedMu    sync.Mutex
 	adminDeniedUntil time.Time
 	adminDeniedHeld  int
+
+	// Accepted admin requests are coalesced too, per source address: the
+	// address, and until when it needs no further record.
+	adminSeenMu sync.Mutex
+	adminSeen   map[string]time.Time
 }
 
 func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, adminHTML []byte) *Server {
@@ -71,6 +76,7 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		limiter:    NewRateLimiter(),
 		schemas:    NewSchemaStore(),
 		stats:      NewStats(),
+		adminSeen:  map[string]time.Time{},
 		adminToken: adminToken,
 		maxBody:    maxBody,
 		startedAt:  time.Now(),
@@ -1066,14 +1072,47 @@ func (s *Server) handleAdminUI(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Account documents carry every credential; no cache may keep one.
+		w.Header().Set("Cache-Control", "no-store")
 		if !tokenEqual(bearerFrom(r), s.adminToken) {
 			s.noteAdminDenied(r)
 			w.Header().Set("WWW-Authenticate", `Bearer realm="xlate-admin"`)
 			jsonError(w, http.StatusUnauthorized, "admin token required")
 			return
 		}
+		s.noteAdminAccess(r)
 		h(w, r)
 	}
+}
+
+const (
+	adminAccessWindow = 10 * time.Minute
+	maxAdminSeen      = 1024
+)
+
+// noteAdminAccess records that the admin token was used from an address.
+// Reading the accounts returns every credential and changes nothing, so
+// without this a stolen token leaves no trace until it is used to edit. One
+// record per address and window: the console polls every few seconds.
+func (s *Server) noteAdminAccess(r *http.Request) {
+	ip := s.clientIP(r)
+	now := time.Now()
+	s.adminSeenMu.Lock()
+	if now.Before(s.adminSeen[ip]) {
+		s.adminSeenMu.Unlock()
+		return
+	}
+	for seen, until := range s.adminSeen {
+		if !now.Before(until) {
+			delete(s.adminSeen, seen)
+		}
+	}
+	if len(s.adminSeen) >= maxAdminSeen {
+		clear(s.adminSeen) // costs a repeated record, never a missing one
+	}
+	s.adminSeen[ip] = now.Add(adminAccessWindow)
+	s.adminSeenMu.Unlock()
+	s.auditEmit("admin", "admin.access", map[string]any{"ip": ip})
 }
 
 // noteAdminDenied records a failed admin authentication. The data plane

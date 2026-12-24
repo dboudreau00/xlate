@@ -4,11 +4,16 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+### Added
+
+- `admin.access` on the audit trail: the admin token was accepted from this address, one record per address and 10 minutes. Reading every credential used to leave no record.
+
 ### Changed
 
 - An answer that is one JSON object is translated whatever its `Content-Type` says. Without a JSON label it used to reach the caller in the destination's own field names. Under strict transforms such an answer can now be refused with `502 upstream_invalid`. A byte order mark in front of the JSON no longer stops the translation. A body with bytes that are not UTF-8 is relayed as it came, where translating used to replace them.
 - A `PUT` that leaves out `drop_unmapped` keeps the stored value, like the other settings. It used to turn the setting off, and unmapped fields reached the other side again. Send `false` to turn it off.
 - A request may carry 64 KiB of request line and headers. It was 1 MiB.
+- Admin API responses carry `Cache-Control: no-store`.
 
 ### Fixed
 
@@ -16,6 +21,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 - A client that stopped reading a response held its connection and handler for ever, and needed no credential to do it. It is cut off after 60 seconds, over HTTP/1.1 and HTTP/2.
 - Connections are reused with several busy destinations too. A limit of 100 idle connections across all of them brought back the reconnecting that 0.5.1 fixed for one.
 - What field discovery recorded is forgotten when the window runs out, not only when it is closed. It stayed listed until then. The copies on the account's activity rows go at the same moment. They used to stay until newer requests pushed them out, and a request that finished later put them back.
+- A state file or audit trail that group or others can access, as a restored copy can be, is set to `0600` when it is opened, and the log says so. A log shipper that reads the trail through its group has to run as root or as xlate's user.
 
 ## [0.5.1] - 2026-12-24
 

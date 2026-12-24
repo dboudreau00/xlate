@@ -1109,7 +1109,7 @@ func TestAuditTrailIntegrity(t *testing.T) {
 
 	t.Run("expected events present", func(t *testing.T) {
 		s := string(raw)
-		for _, ev := range []string{"server.start", "account.create", "ingest.ok", "ingest.denied", "account.rotate"} {
+		for _, ev := range []string{"server.start", "admin.access", "account.create", "ingest.ok", "ingest.denied", "account.rotate"} {
 			if !strings.Contains(s, `"event":"`+ev+`"`) {
 				t.Errorf("missing audit event %q", ev)
 			}
