@@ -4,6 +4,15 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+### Changed
+
+- A request may carry 64 KiB of request line and headers. It was 1 MiB.
+
+### Fixed
+
+- The activity log kept the account id and direction of every request as sent, before authentication. 200 requests with long ids held 169 MB. Both are cut short now.
+- A client that stopped reading a response held its connection and handler for ever, and needed no credential to do it. It is cut off after 60 seconds, over HTTP/1.1 and HTTP/2.
+
 ## [0.5.1] - 2026-12-24
 
 ### Added

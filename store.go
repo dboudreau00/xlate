@@ -23,6 +23,8 @@ const (
 
 var accountIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
+const maxAccountIDLen = 63 // what accountIDRe allows
+
 // errAccountNotFound lets handlers map a miss to 404 without matching on
 // error prose.
 var errAccountNotFound = errors.New("account not found")

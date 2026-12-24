@@ -247,7 +247,7 @@ func displayAddr(listen string) string {
 // newHTTPServer is the listener configuration, separate from main so a
 // test can run the real timeouts against the real handler chain.
 func newHTTPServer(addr string, h http.Handler) *http.Server {
-	return &http.Server{
+	hs := &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -258,11 +258,16 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		// not cancel a running handler, so slow upstreams are unaffected.
 		ReadTimeout: 30 * time.Second,
 		IdleTimeout: 120 * time.Second,
-		// No WriteTimeout: the handler blocks on the upstream call,
-		// which is already bounded by the per-account timeout.
+		// The default is 1 MiB, and the request line counts towards it. The
+		// longest query taken is 8 KiB and the longest token 512 bytes.
+		MaxHeaderBytes: 64 << 10,
+		// No WriteTimeout: it would run while the handler waits on the
+		// upstream call. Writes have a deadline of their own, see armWrite.
 		//
 		// Pinned rather than inherited: this carries bearer credentials,
 		// and a future change to Go's default must not quietly lower it.
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 	}
+	boundHTTP2Writes(hs)
+	return hs
 }

@@ -2,7 +2,10 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -236,6 +239,98 @@ func TestAdvDiscoverUntilCannotBeSmuggledPastValidation(t *testing.T) {
 	}
 	if r := admin(t, ts, "GET", "/api/admin/accounts/smuggle/discover", nil); r.json(t)["active"] != false {
 		t.Error("a past window should not be active")
+	}
+}
+
+// The activity log keeps the account id and direction of requests that nobody
+// has authenticated, and serves them to the console. A request line can be
+// very long, so what it keeps has to be bounded, and it must not hold on to
+// the line behind a short id either.
+func TestAdvActivityLogKeepsNothingLarge(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	mustCreate(t, ts, map[string]any{"id": "acme"})
+	long := strings.Repeat("a", 900_000)
+	for _, path := range []string{
+		"/t/" + long + "/a2b", "/t/acme/" + long, "/t/nosuch/" + long, "/t/" + strings.Repeat("%01", 300_000) + "/a2b",
+	} {
+		if r := call(t, ts, "POST", path, "", `{}`); r.status != 404 {
+			t.Fatalf("%.20s: want 404, got %d", path, r.status)
+		}
+	}
+	entries := srv.logs.List("", 100)
+	if len(entries) != 4 {
+		t.Fatalf("want 4 entries, got %d", len(entries))
+	}
+	for _, e := range entries {
+		for name, v := range map[string]string{"account": e.Account, "direction": e.Direction, "method": e.Method, "err": e.Err} {
+			if len(v) > 80 {
+				t.Errorf("the entry keeps %d bytes of %s", len(v), name)
+			}
+		}
+	}
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 20; i++ {
+		call(t, ts, "POST", "/t/nosuch/a2b?pad="+long, "", `{}`)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if grown := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) >> 20; grown > 6 {
+		t.Errorf("20 requests to an unknown account pinned %d MB", grown)
+	}
+}
+
+// Control characters are dropped from what the log keeps, and what is left can
+// spell a real account. It must not be filed under that account.
+func TestAdvActivityLogEntriesCannotPoseAsAnAccount(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	mustCreate(t, ts, map[string]any{"id": "acme"})
+	total := srv.stats.Snapshot().Total
+	for _, path := range []string{"/t/ac%01me/a2b", "/t/acme%0A/a2b", "/t/acme/a2b%00"} {
+		if r := call(t, ts, "POST", path, "", `{}`); r.status != 404 {
+			t.Errorf("%s: want 404, got %d", path, r.status)
+		}
+	}
+	for _, e := range srv.logs.List("acme", 10) {
+		if e.Direction == "a2b" {
+			t.Errorf("an entry poses as acme a2b: %+v", e)
+		}
+	}
+	// The third is acme's id with a direction that is none, so it is no
+	// data-plane request; the first two are requests to unknown accounts.
+	if got := srv.stats.Snapshot().Total - total; got != 2 {
+		t.Errorf("want 2 requests counted, got %d", got)
+	}
+}
+
+// The request line and headers are read before anything else is known about a
+// caller, so their size is capped well under net/http's default of 1 MiB.
+func TestAdvOversizedHeadersAreRefused(t *testing.T) {
+	var srv *Server
+	newAPI(t, func(s *Server) { srv = s })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := newHTTPServer("", srv.routes())
+	go func() { _ = hs.Serve(ln) }()
+	defer hs.Close()
+	for size, want := range map[int]string{32 << 10: "HTTP/1.1 404", 80 << 10: "HTTP/1.1 431"} {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		fmt.Fprintf(c, "POST /t/%s/a2b HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n", strings.Repeat("a", size))
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(c, got); err != nil || string(got) != want {
+			t.Errorf("a %d byte id: want %s, got %q (%v)", size, want, got, err)
+		}
+		c.Close()
 	}
 }
 

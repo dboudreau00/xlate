@@ -132,7 +132,60 @@ func (s *Server) routes() http.Handler {
 		jsonErrorCode(w, http.StatusNotFound, "not_found", "no such route")
 	})
 
-	return s.recovered(mux)
+	return s.recovered(timedWrites(mux))
+}
+
+const (
+	// writeTimeout is how long a write may wait on a client that is not
+	// reading.
+	writeTimeout = 60 * time.Second
+	// writePiece is how much of a body goes out under one deadline: a slow
+	// client gets a new one for every piece it takes.
+	writePiece = 64 << 10
+)
+
+// responseWriteTimeout is writeTimeout; a test shortens it.
+var responseWriteTimeout = writeTimeout
+
+// armWrite gives the next write its deadline. The error is dropped: a writer
+// without deadlines (a test recorder) needs none, and a dead connection shows
+// at the write itself.
+func armWrite(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(responseWriteTimeout))
+}
+
+// disarmWrite lifts it, for a handler about to wait on something else. Over
+// HTTP/2 a deadline that passes resets the stream even if nothing is being
+// written, and arming it again does not bring the stream back.
+func disarmWrite(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+}
+
+// timedWrites arms the deadline for every request, which covers the answers
+// that are not written through pacedWriter (the mux's redirects, a bare 204).
+func timedWrites(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		armWrite(w)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// pacedWriter writes a response body in pieces, each under a deadline of its
+// own. A client that stops reading is dropped; one that reads slowly gets the
+// whole body.
+type pacedWriter struct{ w http.ResponseWriter }
+
+func (p pacedWriter) Write(b []byte) (int, error) {
+	sent := 0
+	for {
+		piece := b[sent:min(len(b), sent+writePiece)]
+		armWrite(p.w)
+		n, err := p.w.Write(piece)
+		sent += n
+		if err != nil || sent >= len(b) {
+			return sent, err
+		}
+	}
 }
 
 // methodNotAllowed answers 405 with an Allow header and the standard
@@ -209,12 +262,24 @@ func (s *Server) auditRejected(w http.ResponseWriter, r *http.Request, account s
 // ---------------------------------------------------------------------------
 // Data plane
 
+// logSegment is a path segment as the activity log keeps it. The log holds it
+// before anything is checked, so it is bounded and cleaned, and one that was
+// changed ends in an ellipsis so it cannot pass for the account it resembles.
+// The result is a copy: a substring would keep the whole request line alive.
+func logSegment(seg string, max int) string {
+	c := safeLogValue(seg, max)
+	if c != seg {
+		c = strings.TrimSuffix(c, "…") + "…"
+	}
+	return c
+}
+
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	id := r.PathValue("id")
 	dirStr := r.PathValue("dir")
 
-	entry := LogEntry{Time: start.UTC(), Account: id, Direction: dirStr, Method: safeLogValue(r.Method, 16)}
+	entry := LogEntry{Time: start.UTC(), Account: logSegment(id, maxAccountIDLen), Direction: logSegment(dirStr, 16), Method: safeLogValue(r.Method, 16)}
 	defer func() {
 		entry.LatencyMs = time.Since(start).Milliseconds()
 		s.logs.Add(entry)
@@ -474,6 +539,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	disarmWrite(w) // the destination may take longer than writeTimeout
 	resp, err := s.client.Do(req)
 	if err != nil {
 		// Detail goes to activity/audit logs only; the caller is the
@@ -583,7 +649,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		"applied": entry.Applied, "warnings": entry.Warnings,
 	})
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(outResp)
+	_, _ = pacedWriter{w}.Write(outResp)
 }
 
 // onTrip runs the tripwire procedure: audit first (fsynced), then alert,
@@ -946,7 +1012,7 @@ func (s *Server) handleAdminUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-	_, _ = w.Write(s.adminHTML)
+	_, _ = pacedWriter{w}.Write(s.adminHTML)
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,7 +1123,7 @@ func writeStoreError(w http.ResponseWriter, err error) {
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(pacedWriter{w}).Encode(v)
 }
 
 // jsonErrorCode is the error envelope: a human message plus a stable

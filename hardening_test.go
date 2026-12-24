@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -281,6 +284,288 @@ func TestStalledBodyDoesNotHoldConnection(t *testing.T) {
 		t.Errorf("response took %v with a 1s ReadTimeout", d)
 	} else {
 		t.Logf("stalled request answered after %v", d)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Write deadlines
+
+// shortWriteTimeout sets the deadline a response piece gets, for one test. It
+// must run before newAPI, so that it is undone after the server has stopped.
+func shortWriteTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	was := responseWriteTimeout
+	responseWriteTimeout = d
+	t.Cleanup(func() { responseWriteTimeout = was })
+}
+
+// realServer is the real routes behind the production listener config. Over TLS
+// it speaks HTTP/2 to a client that offers it.
+type realServer struct {
+	addr     string
+	opened   atomic.Int32
+	closed   chan struct{} // one value per connection closed
+	returned chan string   // the protocol of each request whose handler is done
+}
+
+func newRealServer(t *testing.T, srv *Server, secure bool) *realServer {
+	t.Helper()
+	rs := &realServer{closed: make(chan struct{}, 64), returned: make(chan string, 64)}
+	routes := srv.routes()
+	hs := newHTTPServer("", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routes.ServeHTTP(w, r)
+		rs.returned <- r.Proto
+	}))
+	hs.ConnState = func(_ net.Conn, st http.ConnState) {
+		switch st {
+		case http.StateNew:
+			rs.opened.Add(1)
+		case http.StateClosed:
+			rs.closed <- struct{}{}
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs.addr = ln.Addr().String()
+	ln = fixedBuffers{ln}
+	if secure {
+		donor := httptest.NewTLSServer(http.NotFoundHandler())
+		hs.TLSConfig.Certificates = donor.TLS.Certificates
+		donor.Close()
+		go func() { _ = hs.ServeTLS(ln, "", "") }()
+	} else {
+		go func() { _ = hs.Serve(ln) }()
+	}
+	t.Cleanup(func() { _ = hs.Close() })
+	return rs
+}
+
+// socketBuffer is a fixed size for both ends. Left alone, Linux lets them grow
+// to several megabytes on loopback, which hides from the handler that a client
+// reads slowly. Much smaller, and the transfer itself crawls.
+const socketBuffer = 256 << 10
+
+type fixedBuffers struct{ net.Listener }
+
+func (l fixedBuffers) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetWriteBuffer(socketBuffer)
+	}
+	return c, err
+}
+
+func (rs *realServer) dial(ctx context.Context) (net.Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", rs.addr)
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(socketBuffer)
+	}
+	return c, err
+}
+
+// client keeps its connection between requests, as a partner's would.
+func (rs *realServer) client(t *testing.T) *http.Client {
+	tr := &http.Transport{
+		DialContext:       func(ctx context.Context, _, _ string) (net.Conn, error) { return rs.dial(ctx) },
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // a throwaway certificate on loopback
+		ForceAttemptHTTP2: true,
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: tr, Timeout: time.Minute}
+}
+
+// h2Get is what an HTTP/2 client sends for GET /admin/, written out by hand
+// because net/http's client cannot be made to stop reading. With open set it
+// allows the server to send as much as it likes; without, the server may send
+// 64 KiB and must then wait to be allowed more.
+func h2Get(open bool) []byte {
+	b := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+	if open {
+		b = append(b, 0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff) // SETTINGS: initial window
+		b = append(b, 0, 0, 4, 8, 0, 0, 0, 0, 0, 0x7f, 0xff, 0x00, 0x00)       // WINDOW_UPDATE: the connection's
+	} else {
+		b = append(b, 0, 0, 0, 4, 0, 0, 0, 0, 0)
+	}
+	// :method GET, :scheme https, :path /admin/, :authority x
+	fields := append([]byte{0x82, 0x87, 0x04, 7}, "/admin/"...)
+	fields = append(fields, 0x01, 1, 'x')
+	b = append(b, 0, 0, byte(len(fields)), 1, 5, 0, 0, 0, 1) // HEADERS, the whole request
+	return append(b, fields...)
+}
+
+// Without a write deadline a client that asks for a page and never reads it
+// held a connection and its handler until the peer went away, past every other
+// timeout, and needed no credential to do it.
+func TestStalledReaderIsDropped(t *testing.T) {
+	shortWriteTimeout(t, 300*time.Millisecond)
+	big := bytes.Repeat([]byte("x"), 16<<20)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write(big)
+	}))
+	t.Cleanup(up.Close)
+
+	const tok = "xk_stalled_reader_0123456789"
+	for _, tc := range []struct {
+		name, send, proto string
+		h2, reads         bool
+	}{
+		{name: "the console page", proto: "HTTP/1.1", send: "GET /admin/ HTTP/1.1\r\nHost: x\r\n\r\n"},
+		{name: "a relayed answer", proto: "HTTP/1.1",
+			send: "POST /t/x/a2b HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + tok + "\r\nContent-Length: 2\r\n\r\n{}"},
+		{name: "HTTP/2, connection not read", proto: "HTTP/2.0", h2: true, send: string(h2Get(true))},
+		{name: "HTTP/2, stream not read", proto: "HTTP/2.0", h2: true, reads: true, send: string(h2Get(false))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.h2 && !tc.reads && !http2WritesBounded {
+				t.Skip("needs net/http from Go 1.24, see http2_old.go")
+			}
+			t.Parallel()
+			var srv *Server
+			ts := newAPI(t, func(s *Server) { srv, s.adminHTML, s.maxBody = s, big, 32<<20 })
+			mustCreate(t, ts, map[string]any{"id": "x", "a": map[string]any{"inbound_token": tok}, "b": map[string]any{"target_url": up.URL}})
+			rs := newRealServer(t, srv, tc.h2)
+			c, err := rs.dial(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if tc.h2 {
+				c = tls.Client(c, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+			}
+			if _, err := io.WriteString(c, tc.send); err != nil {
+				t.Fatal(err)
+			}
+			if tc.reads {
+				go func() { _, _ = io.Copy(io.Discard, c) }()
+			}
+			select {
+			case proto := <-rs.returned:
+				if proto != tc.proto {
+					t.Errorf("served over %s, want %s", proto, tc.proto)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the handler is still waiting on a client that does not read")
+			}
+			if tc.reads {
+				return // only the stream was at fault, so the connection stays
+			}
+			select {
+			case <-rs.closed:
+			case <-time.After(20 * time.Second):
+				t.Error("the connection is still open")
+			}
+		})
+	}
+}
+
+// The deadline is for a client that has stopped, not for a slow one: as long as
+// it keeps reading it gets everything, however long the whole body takes.
+func TestSlowReaderGetsTheWholeAnswer(t *testing.T) {
+	const deadline = 600 * time.Millisecond
+	shortWriteTimeout(t, deadline)
+	page := bytes.Repeat([]byte("0123456789abcdef"), 1<<20)
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
+		t.Run(proto, func(t *testing.T) {
+			t.Parallel()
+			var srv *Server
+			newAPI(t, func(s *Server) { srv, s.adminHTML = s, page })
+			secure := proto == "HTTP/2.0"
+			rs := newRealServer(t, srv, secure)
+			url := "http://" + rs.addr + "/admin/"
+			if secure {
+				url = "https://" + rs.addr + "/admin/"
+			}
+			start := time.Now()
+			resp, err := rs.client(t).Get(url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.Proto != proto {
+				t.Fatalf("served over %s", resp.Proto)
+			}
+			var got bytes.Buffer
+			for {
+				n, err := io.CopyN(&got, resp.Body, 256<<10)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatalf("cut off after %d of %d bytes and %v: %v", int64(got.Len())+n, len(page), time.Since(start), err)
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+			if !bytes.Equal(got.Bytes(), page) {
+				t.Errorf("got %d bytes, want %d unchanged", got.Len(), len(page))
+			}
+			if d := time.Since(start); d < 2*deadline {
+				t.Errorf("read in %v, too fast to show anything with a deadline of %v", d, deadline)
+			}
+		})
+	}
+}
+
+// A destination may take far longer than the write deadline, which must start
+// when the answer is written. Armed when the request came in, it would have
+// passed by then: the answer is lost, and over HTTP/2 the stream is reset
+// before there is one. The requests around the slow one share its connection.
+func TestLongWaitForTheDestinationStillGetsItsAnswer(t *testing.T) {
+	const deadline = 400 * time.Millisecond
+	shortWriteTimeout(t, deadline)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(2 * deadline)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"payment_proof":"P-1"}`)
+	}))
+	t.Cleanup(up.Close)
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
+		t.Run(proto, func(t *testing.T) {
+			t.Parallel()
+			var srv *Server
+			ts := newAPI(t, func(s *Server) { srv = s })
+			acct := mustCreate(t, ts, map[string]any{"id": "slow", "b": map[string]any{"target_url": up.URL},
+				"map": []map[string]any{{"a": "payment_id", "b": "payment_proof"}}})
+			secure := proto == "HTTP/2.0"
+			rs := newRealServer(t, srv, secure)
+			base := "http://" + rs.addr
+			if secure {
+				base = "https://" + rs.addr
+			}
+			hc := rs.client(t)
+			send := func(method, path, body string) string {
+				t.Helper()
+				r, err := http.NewRequest(method, base+path, strings.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Header.Set("Authorization", "Bearer "+sideToken(acct, "a"))
+				resp, err := hc.Do(r)
+				if err != nil {
+					t.Fatalf("%s %s: %v", method, path, err)
+				}
+				defer resp.Body.Close()
+				b, err := io.ReadAll(resp.Body)
+				if err != nil || resp.StatusCode != 200 || resp.Proto != proto {
+					t.Fatalf("%s %s: %s %d %q (%v)", method, path, resp.Proto, resp.StatusCode, b, err)
+				}
+				return strings.TrimSpace(string(b))
+			}
+			send("GET", "/healthz", "")
+			for i := 0; i < 2; i++ {
+				if got := send("POST", "/t/slow/a2b", `{"payment_id":"P-1"}`); got != `{"payment_id":"P-1"}` {
+					t.Errorf("got %s", got)
+				}
+				time.Sleep(deadline * 3 / 2) // idle for longer than the deadline as well
+			}
+			send("GET", "/healthz", "")
+			if n := rs.opened.Load(); n != 1 {
+				t.Errorf("%d connections for requests that should share one", n)
+			}
+		})
 	}
 }
 
