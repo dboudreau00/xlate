@@ -786,20 +786,12 @@ func (s *Server) handleDiscoverSet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
-	acct, ok := s.store.Get(id)
-	if !ok {
-		jsonError(w, http.StatusNotFound, "account not found")
-		return
+	var until *time.Time
+	if *in.Minutes > 0 {
+		u := time.Now().UTC().Add(time.Duration(*in.Minutes) * time.Minute)
+		until = &u
 	}
-	updated := acct.clone()
-	if *in.Minutes == 0 {
-		updated.DiscoverUntil = nil
-	} else {
-		until := time.Now().UTC().Add(time.Duration(*in.Minutes) * time.Minute)
-		updated.DiscoverUntil = &until
-	}
-	enabled := updated.Enabled
-	out, err := s.store.Update(&accountInput{Account: *updated, Enabled: &enabled})
+	out, err := s.store.SetDiscoverUntil(id, until)
 	if err != nil {
 		writeStoreError(w, err)
 		return

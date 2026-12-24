@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // Defects found by following the documented first deploy to the letter and
@@ -56,5 +58,76 @@ func TestCheckWebhook(t *testing.T) {
 		} else if strings.Contains(err.Error(), bad) {
 			t.Errorf("the error echoes the URL: %v", err)
 		}
+	}
+}
+
+// Opening discovery used to write back the whole account as loaded a moment
+// before, so a token rotated in between was live again.
+func TestDiscoverKeepsAConcurrentRotation(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	mustCreate(t, ts, map[string]any{"id": "x"})
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					admin(t, ts, "POST", "/api/admin/accounts/x/discover", map[string]any{"minutes": 5})
+				}
+			}
+		}()
+	}
+	undone := 0
+	for i := 0; i < 40; i++ {
+		tok, err := srv.store.Rotate("x", "a", "inbound")
+		if err != nil {
+			t.Error(err)
+			break
+		}
+		time.Sleep(3 * time.Millisecond)
+		if a, _ := srv.store.Get("x"); a.A.InboundToken != tok {
+			undone++
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if undone > 0 {
+		t.Errorf("%d of 40 rotations were undone", undone)
+	}
+}
+
+// The window has its own route, which audits it. Saving an account document
+// loaded earlier must neither close it nor open it again.
+func TestSavingAnAccountLeavesTheDiscoveryWindowAlone(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	future := time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339)
+	active := func() bool {
+		a, _ := srv.store.Get("x")
+		return a.discovering()
+	}
+
+	mustCreate(t, ts, map[string]any{"id": "x", "discover_until": future})
+	if active() {
+		t.Error("creating an account opened a window that no record mentions")
+	}
+	discoverOn(t, ts, "x", 60)
+	if r := admin(t, ts, "PUT", "/api/admin/accounts/x", map[string]any{"name": "loaded before Start"}); r.status != 200 {
+		t.Fatalf("PUT: %d %s", r.status, r.body)
+	}
+	if !active() {
+		t.Error("saving closed the window")
+	}
+	admin(t, ts, "POST", "/api/admin/accounts/x/discover", map[string]any{"minutes": 0})
+	admin(t, ts, "PUT", "/api/admin/accounts/x", map[string]any{"name": "loaded before Stop", "discover_until": future})
+	if active() {
+		t.Error("saving opened the window again")
 	}
 }

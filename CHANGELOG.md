@@ -12,10 +12,15 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 - **xlate refuses to start on the placeholder admin token or alert secret from `deploy/xlate.env.example`.** They are published and passed every other rule. If you run on them, set your own before you upgrade.
 - `-alert-webhook` must be an absolute `http(s)` URL, or startup fails. A URL without a scheme used to surface as `alert.failed` during the first real attack.
+- `discover_until` in an account document is ignored. The discovery window has its own route.
 - Go 1.26.12 is pinned, in `go.mod` and in the Dockerfile's build image. It clears GO-2026-7049, GO-2026-7051 and GO-2026-7052 in net/http. (1.26.11 had cleared GO-2026-6859.)
 
 ### Fixed
 
+- Opening or closing field discovery wrote back the whole account as loaded a moment earlier, so a token rotated at the same time was undone and the retired one worked again.
+- Saving an account in the console sent back the inbound tokens, outbound tokens and enabled flag it had loaded. An editor left open could revive a rotated token or re-enable an account the tripwire had frozen. It now sends them only if they were changed.
+- In the console, tabbing into an outbound token field and typing added to the old token instead of replacing it.
+- Saving an account could close a discovery window opened since the editor loaded, or reopen one that had been stopped, with nothing on the audit trail.
 - A second xlate started on the same port and files wrote into the running instance's audit trail before it failed, and the trail stopped verifying. It now stops before opening either file, and so does a start with a certificate that cannot be loaded.
 
 ## [0.5.0] - 2026-11-02

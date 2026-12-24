@@ -919,7 +919,7 @@ function renderEditor() {
   $("ed-idwrap").classList.toggle("hidden", !create);
   $("ed-id").value = E.id;
   $("ed-name").value = E.name;
-  $("ed-enabled").checked = !!E.enabled;
+  $("ed-enabled").checked = S.savedEnabled = !!E.enabled;
   $("ea-label").value = E.a.label; $("eb-label").value = E.b.label;
   $("ea-url").value = E.a.target_url; $("eb-url").value = E.b.target_url;
   setTok("ea-tin", E.a.inbound_token); setTok("ea-tout", E.a.outbound_token);
@@ -975,7 +975,7 @@ $("eb-label").addEventListener("input", refreshSideHeads);
 const revealed = new Set();
 function setTok(id, val) {
   const el = $(id);
-  el.dataset.real = val || "";
+  el.dataset.real = el.dataset.saved = val || "";
   revealed.delete(id);
   el.value = val ? mask(val) : "";
 }
@@ -999,6 +999,9 @@ document.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click"
     if (!revealed.has(id)) {
       revealed.add(id);
       el.value = el.dataset.real;
+      // Tabbing in selects the field; swapping the value drops that, and a
+      // new token would be typed onto the end of the old one.
+      el.select();
       const b = document.querySelector(`[data-tok="${id}"]`);
       if (b) b.textContent = "Hide";
     }
@@ -1108,29 +1111,39 @@ function collect() {
   E.strict_transforms = $("ed-strict").checked;
   E.timeout_sec = parseInt($("ed-timeout").value, 10) || 15;
   E.rate_limit_per_min = parseInt($("ed-rate").value, 10) || 0;
-  // Inbound tokens: blank means "keep stored" server-side; send what we
-  // hold. Outbound tokens are editable here, so the console always
-  // expresses explicit state: an emptied field is sent as the "none"
-  // sentinel (clear — forward without Authorization), never as blank,
-  // because blank would silently keep the old credential.
-  E.a.inbound_token = $("ea-tin").dataset.real;
-  E.b.inbound_token = $("eb-tin").dataset.real;
-  E.a.outbound_token = $("ea-tout").dataset.real || "none";
-  E.b.outbound_token = $("eb-tout").dataset.real || "none";
   E.a.inbound_methods = pickedMethods("a");
   E.b.inbound_methods = pickedMethods("b");
+}
+
+/* What Save sends. The editor can stay open for hours while a token is
+   rotated elsewhere or the tripwire freezes the account, so a credential or
+   the enabled flag goes out only if it was changed here; blank or absent
+   keeps what the server holds. Sending the loaded value back would revive a
+   retired token or a frozen account. */
+function saveDoc() {
+  const E = S.E;
+  // An emptied outbound field is an explicit clear, sent as "none".
+  const outTok = id => {
+    const d = $(id).dataset;
+    return !S.createMode && d.real === d.saved ? "" : (d.real || "none");
+  };
+  const doc = { ...E,
+    a: { ...E.a, inbound_token: "", outbound_token: outTok("ea-tout") },
+    b: { ...E.b, inbound_token: "", outbound_token: outTok("eb-tout") } };
+  if (!S.createMode && E.enabled === S.savedEnabled) delete doc.enabled;
+  return doc;
 }
 
 $("btn-save").addEventListener("click", async () => {
   collect();
   try {
     if (S.createMode) {
-      S.E = await api("/api/admin/accounts", { method: "POST", body: JSON.stringify(S.E) });
+      S.E = await api("/api/admin/accounts", { method: "POST", body: JSON.stringify(saveDoc()) });
       S.createMode = false;
       toast("Account created");
     } else {
       S.E = await api("/api/admin/accounts/" + encodeURIComponent(S.E.id),
-        { method: "PUT", body: JSON.stringify(S.E) });
+        { method: "PUT", body: JSON.stringify(saveDoc()) });
       toast("Saved");
     }
     renderEditor();
