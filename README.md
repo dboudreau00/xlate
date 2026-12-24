@@ -184,7 +184,7 @@ Errors are a stable envelope: `{"error": "<human>", "code": "<machine>"}`.
 | `502` | `no_target` / `upstream_failed` / `upstream_read` / `upstream_oversize` / `bad_target` / `upstream_invalid` | destination problems (detail in logs only); `upstream_invalid` is a response refused by strict transforms or by the [array](#arrays) rules |
 | `500` | `internal` | encode failure or recovered panic |
 
-Every route answers with this envelope, including unknown paths and wrong methods.
+Every route answers with this envelope, including unknown paths and wrong methods. The exceptions are redirects (`/` and `/admin` lead to the console, and a path that contains `//` or `..` leads to its cleaned form) and the plain-text error that Go's HTTP server sends for a request it will not read (malformed, or more than 64 KiB of headers).
 
 ### Methods
 
@@ -401,7 +401,7 @@ The activity ring answers *what just happened* and holds only the last `-log-siz
 
 ## Audit trail
 
-Append-only JSONL at `-audit`, opened `0600`. Records are **hash-chained**: each carries `prev` (the prior record's hash) and `hash` (SHA-256 over its own canonical serialization). Insertion, deletion, edit, or reorder breaks the chain from that point forward:
+Append-only JSONL at `-audit`, mode `0600`. Records are **hash-chained**: each carries `prev` (the prior record's hash) and `hash` (SHA-256 over its own canonical serialization). A record that is edited, inserted, reordered, or removed from the start or the middle breaks the chain from that point forward:
 
 ```sh
 xlate -verify-audit /var/log/xlate/trail.jsonl
@@ -420,7 +420,7 @@ Events: `server.start/stop/panic`, `account.create/update/delete/rotate/frozen/r
 
 The trail is never rotated by xlate and must never be truncated under it. [DEPLOYMENT.md](DEPLOYMENT.md#10-keep-the-audit-trail-in-hand) has the way to rotate it.
 
-Tamper-evidence is not tamper-*proofing*: an attacker with write access and the code can rebuild the chain. It reliably catches casual edits and truncation; for stronger guarantees, ship the trail off-host (it's line-oriented JSONL — any log shipper works) and compare tails.
+Tamper-evidence is not tamper-*proofing*. The chain cannot show that the newest records were removed, because what is left is a shorter chain that verifies. Nor can it show that someone with write access and the code replaced the whole file. Against both, note the count and the tail that the verifier prints, and keep them off the host: until you rotate the file, the count never goes down and that tail stays in it. For stronger guarantees, ship the trail off-host as it is written (it is line-oriented JSONL, so any log shipper works) and compare tails.
 
 ## Tripwire & alerts
 
@@ -503,6 +503,7 @@ Two consequences worth knowing before you deploy:
 docker build -t xlate:0.5.1 .
 (umask 077; echo "XLATE_ADMIN_TOKEN=$(openssl rand -hex 32)" > xlate.env)
 docker run -d --name xlate --restart unless-stopped --stop-timeout 310 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8080:8080 --env-file xlate.env \
   -v xlate-data:/var/lib/xlate xlate:0.5.1
 ```
@@ -549,7 +550,7 @@ One process, three parts. The **data plane** (`/t/{account}/{a2b|b2a}`) runs eve
 ### Known limitations
 
 - Single node. Two instances behind a balancer each enforce rate limits on their own.
-- The audit trail is tamper-evident, not tamper-proof. Someone with write access and the code can rebuild the chain, so ship the trail off-host and compare tails for a stronger guarantee.
+- The audit trail is tamper-evident, not tamper-proof. The newest records can be removed without breaking the chain, and someone with write access and the code can rebuild it, so ship the trail off-host and compare tails for a stronger guarantee.
 - Target URLs are admin-supplied and unrestricted, so an untrusted admin is an SSRF primitive. Egress-filter the host.
 - Unknown accounts answer `404` before the tripwire, so account IDs can be probed without being counted.
 - Past a few thousand requests a second (about 4,000 in the benchmark above) more callers add latency, not throughput. Cap concurrency in front.

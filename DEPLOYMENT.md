@@ -47,6 +47,8 @@ Build a static binary. With Go installed, from a checkout of this repository:
 CGO_ENABLED=0 go build -trimpath -o xlate .
 ```
 
+Go 1.21 or later is enough. If it is older than the version pinned in `go.mod`, it fetches that one by itself, which needs outbound access to `proxy.golang.org`. Where `GOTOOLCHAIN=local` is set, as in the official Go container images, it builds with the Go it has instead, which then lacks the security fixes of the pinned one. `go version -m xlate` shows what a binary was built with.
+
 Building on another machine works too: add `GOOS=linux` and `GOARCH=amd64` (or `arm64`) and copy the file over. Then, on the server, from the same checkout:
 
 ```sh
@@ -81,6 +83,7 @@ Put later changes to the flags in a drop-in, not in the unit file, so an upgrade
 docker build -t xlate:0.5.1 .
 (umask 077; echo "XLATE_ADMIN_TOKEN=$(openssl rand -hex 32)" > xlate.env)
 docker run -d --name xlate --restart unless-stopped --stop-timeout 310 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8080:8080 --env-file xlate.env \
   -v xlate-data:/var/lib/xlate xlate:0.5.1
 ```
@@ -90,6 +93,7 @@ What each part is for:
 - `xlate.env` holds the token you will sign in with. xlate never prints a token you set, so this file is the only place to read it.
 - `--restart unless-stopped` brings it back after a reboot.
 - `--stop-timeout 310` lets requests in flight finish. Docker's default is 10 seconds, and xlate may legitimately be waiting on a slow destination for as long as its account's timeout.
+- `--read-only`, `--cap-drop ALL` and `--security-opt no-new-privileges` take away what xlate does not need. It writes to its volume and nowhere else.
 - `127.0.0.1:8080:8080` keeps plain HTTP off the network. Written as `8080:8080` the port is published on every interface.
 - The named volume keeps the state file and the trail. With a bind mount instead, `chown 65532:65532` the host directory first.
 
@@ -161,6 +165,8 @@ Every file should read `-rw-------`.
 ## 4. Put TLS in front
 
 Partner tokens are bearer credentials, so nobody outside the server should reach xlate over plain HTTP. There are two ways to do it.
+
+This is about calls coming in. Calls going out to an `https://` destination need no setup: under the unit from step 2, xlate resolves names and checks certificates against the system's trust store. For a destination with a private certificate authority, see [step 6](#a-destination-with-its-own-certificate-authority).
 
 ### Behind nginx
 
@@ -360,6 +366,22 @@ Check three things: the status is the destination's own, `X-Xlate-Applied` count
 - Branch on `code` in an error body, never on the text.
 - Send an `Idempotency-Key` with every write. A `502` can mean that the destination acted and the answer was lost, and the key is what makes a retry safe.
 
+### A destination with its own certificate authority
+
+If a destination's certificate is self-signed or comes from a private authority, the partner gets `502 upstream_failed`, and the **Activity** row reads `tls: failed to verify certificate: x509: certificate signed by unknown authority`. xlate has no setting that skips the check. Give the server the authority's root certificate instead:
+
+```sh
+sudo cp partner-root.crt /usr/local/share/ca-certificates/partner-root.crt
+sudo update-ca-certificates
+sudo systemctl restart xlate
+```
+
+The restart matters, because xlate reads the trust store once, at start. With Docker, add this line to `docker run` and create the container again. The public authorities stay trusted:
+
+```text
+  -v "$PWD/partner-root.crt":/etc/ssl/certs/partner-root.crt:ro \
+```
+
 ## 7. Turn on alerts, and test them
 
 Without a webhook the tripwire still locks an account under attack, and nobody is told. xlate posts JSON to one URL:
@@ -465,6 +487,8 @@ curl -s --retry 10 --retry-connrefused --retry-delay 1 $XL/healthz
 
 `accounts` should be the number you expect.
 
+**A restore brings back every token as it was when the copy was made.** One that has been rotated since is valid again, and the new one is not. If you rotated it because it leaked, rotate it again now.
+
 With Docker, do not use `docker cp` to put it back. It writes the file as root, and xlate does not run as root:
 
 ```sh
@@ -497,7 +521,7 @@ audit chain OK: 48213 records, tail 5dc072ac0ffb…
 
 The new file starts a new chain. To check an archive, `gunzip` a copy and run the verifier on it.
 
-Verify on a schedule, not only when you suspect something. The command exits non-zero on failure, so a cron job is enough. It takes about 12 seconds for a million records. On a busy gateway it can catch the last line half written and call it torn. Run it again before you worry.
+Verify on a schedule, not only when you suspect something. Keep the count and the tail it prints, off the host. The chain shows a record that was edited, inserted, reordered, or removed from the start or the middle. It cannot show that the newest records were removed or that the whole file was replaced, but your note can: until you rotate the file, the count never goes down and the tail you wrote down stays in it. The command exits non-zero on failure, so a cron job is enough. It takes about 12 seconds for a million records. On a busy gateway it can catch the last line half written and call it torn. Run it again before you worry.
 
 Someone with write access to the server could rebuild the chain. If that matters to you, ship the file to another machine as it is written, with any log shipper, and compare tails. Run the shipper as root or as `xlate`: xlate sets the file back to mode `0600` at every start.
 
@@ -527,7 +551,7 @@ sudo systemctl start xlate
 curl -s --retry 10 --retry-connrefused --retry-delay 1 $XL/healthz
 ```
 
-Changes made to accounts since the upgrade are lost, so make them again.
+Changes made to accounts since the upgrade are lost, so make them again. That includes rotated tokens: the old ones are valid again until you rotate them once more.
 
 ## 12. Rotate credentials
 
@@ -582,6 +606,7 @@ Ask for the `code` in the response body, then find the request under **Activity*
 | `transform_failed`, `array_invalid` (422) | data that does not fit the map | `fields` names the paths. Nothing was forwarded |
 | `no_target` (502) | the receiving side has no `target_url` | set it |
 | `upstream_failed` (502) | the destination could not be reached | the **Activity** row has the reason: DNS, timeout, refused connection |
+| `upstream_failed` (502), with `certificate signed by unknown authority` under **Activity** | the destination's certificate is self-signed or from a private authority | install its root certificate and restart, see [step 6](#a-destination-with-its-own-certificate-authority) |
 | `upstream_read`, `upstream_oversize`, `upstream_invalid` (502) | it answered, but the answer broke off, was over `-max-body`, or did not fit the map | **the destination may have acted.** Check there before anyone retries |
 | an HTML page, not JSON | nginx answered, not xlate: a rate limit, a body over `client_max_body_size`, or xlate is down | look in the nginx access log |
 

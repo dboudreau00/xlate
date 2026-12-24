@@ -7,6 +7,7 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 ### Added
 
 - `admin.access` on the audit trail: the admin token was accepted from this address, one record per address and 10 minutes. Reading every credential used to leave no record.
+- DEPLOYMENT.md covers a destination with a private certificate authority, a hardened `docker run`, the tokens a restore brings back, and what it takes to build.
 
 ### Changed
 
@@ -25,6 +26,8 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 - What field discovery recorded is forgotten when the window runs out, not only when it is closed. It stayed listed until then. The copies on the account's activity rows go at the same moment. They used to stay until newer requests pushed them out, and a request that finished later put them back.
 - A state file or audit trail that group or others can access, as a restored copy can be, is set to `0600` when it is opened, and the log says so. A log shipper that reads the trail through its group has to run as root or as xlate's user.
 - A query parameter whose name is not valid UTF-8 is refused with `400 validation_failed`. `%FF` was taken for a top-level array.
+- The docs said that the audit chain catches truncation. It cannot show that the newest records were removed, and they now say so and what to do about it.
+- The README said that every route answers with the JSON envelope. It lists the two answers that do not.
 - Tests now cover the other side's token, a disabled account, a discovery window that has run out and the audit trail's file mode. Removing any of these protections passed the unit tests.
 
 ## [0.5.1] - 2026-12-24
