@@ -1,0 +1,82 @@
+//go:build e2e
+
+package main
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// runOnce starts the binary expecting it to refuse, and returns what it said.
+func runOnce(t *testing.T, env []string, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary(t), args...)
+	cmd.Env = append(cmd.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("xlate kept running with %v %v", env, args)
+	}
+	if err == nil {
+		t.Fatalf("xlate exited cleanly with %v %v", env, args)
+	}
+	return string(out)
+}
+
+func TestMisconfiguredFirstStartIsRefused(t *testing.T) {
+	env := exampleEnv(t)
+	dir := t.TempDir()
+	files := []string{"-listen", "127.0.0.1:0", "-state", filepath.Join(dir, "s.json"), "-audit", filepath.Join(dir, "t.jsonl")}
+
+	out := runOnce(t, []string{"XLATE_ADMIN_TOKEN=" + env["XLATE_ADMIN_TOKEN"]}, files...)
+	if !strings.Contains(out, "placeholder") {
+		t.Errorf("example admin token: %s", out)
+	}
+	own := append([]string{"-admin-token", adminTok}, files...)
+	out = runOnce(t, nil, append(own, "-alert-webhook", "ops.example/hooks/secret-path")...)
+	if !strings.Contains(out, "-alert-webhook") || strings.Contains(out, "secret-path") {
+		t.Errorf("webhook without a scheme: %s", out)
+	}
+	out = runOnce(t, []string{"XLATE_ALERT_SECRET=" + env["XLATE_ALERT_SECRET"]},
+		append(own, "-alert-webhook", "https://ops.example/hook")...)
+	if !strings.Contains(out, "placeholder") {
+		t.Errorf("example alert secret: %s", out)
+	}
+	missing := filepath.Join(dir, "missing.pem")
+	out = runOnce(t, nil, append(own, "-tls-cert", missing, "-tls-key", missing)...)
+	if !strings.Contains(out, "tls:") {
+		t.Errorf("missing certificate: %s", out)
+	}
+	// A supervisor retries for ever, so a refused start must not leave a
+	// record each time.
+	if _, err := os.Stat(filepath.Join(dir, "t.jsonl")); !os.IsNotExist(err) {
+		t.Errorf("a refused start touched the audit trail (stat: %v)", err)
+	}
+}
+
+// Starting a second copy by hand is an easy mistake. It must fail without
+// touching the running instance's trail.
+func TestSecondInstanceLeavesTheTrailAlone(t *testing.T) {
+	in := start(t)
+	mkAccount(t, in, map[string]any{"id": "x"})
+	out := runOnce(t, nil, "-listen", strings.TrimPrefix(in.base, "http://"),
+		"-state", in.statePath, "-audit", in.auditPath, "-admin-token", adminTok)
+	if !strings.Contains(out, "listen") {
+		t.Errorf("want a listen error, got %s", out)
+	}
+	// A record shorter than the server.start the second copy used to write:
+	// whatever of that is left after it no longer parses.
+	if st, _, b := do(t, "POST", in.base+"/api/admin/accounts/x/tripwire/reset", adminTok, nil, nil); st != 200 {
+		t.Fatalf("reset: %d %s", st, b)
+	}
+	b, err := exec.Command(binary(t), "-verify-audit", in.auditPath).CombinedOutput()
+	if err != nil {
+		t.Errorf("the trail no longer verifies: %s", b)
+	}
+}

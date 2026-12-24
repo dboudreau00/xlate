@@ -16,7 +16,9 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -110,6 +112,37 @@ func main() {
 		log.Fatalf("%v (use e.g. `openssl rand -hex 32`)", err)
 	}
 
+	secret := *alertSecret
+	if secret == "" {
+		secret = os.Getenv("XLATE_ALERT_SECRET")
+	}
+	if *alertWebhook != "" {
+		if err := checkWebhook(*alertWebhook, secret); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	// Loaded here rather than by ServeTLS, which would find a wrong path only
+	// after server.start was on the trail: one more record on every restart a
+	// supervisor tries.
+	var certs []tls.Certificate
+	if *tlsCert != "" {
+		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+		if err != nil {
+			log.Fatalf("tls: %v", err)
+		}
+		certs = append(certs, cert)
+	}
+
+	// The port is taken before either file is opened. A second copy started
+	// by mistake then stops here; opening the trail first let it write its own
+	// server.start over the end of the running instance's file, which breaks
+	// the hash chain for good.
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+
 	store, err := OpenStore(*statePath)
 	if err != nil {
 		log.Fatalf("state: %v", err)
@@ -125,10 +158,6 @@ func main() {
 		log.Print("WARNING: audit trail disabled (-audit \"\")")
 	}
 
-	secret := *alertSecret
-	if secret == "" {
-		secret = os.Getenv("XLATE_ALERT_SECRET")
-	}
 	if *alertWebhook != "" && secret == "" {
 		log.Print("WARNING: alert webhook is unsigned (-alert-secret unset); receivers cannot authenticate alerts")
 	}
@@ -139,6 +168,7 @@ func main() {
 	srv.alerter = NewAlerter(*alertWebhook, secret, audit)
 	srv.trustProxy = *trustProxy
 	hs := newHTTPServer(*listen, srv.routes())
+	hs.TLSConfig.Certificates = certs
 
 	scheme := "http"
 	if *tlsCert != "" && *tlsKey != "" {
@@ -182,14 +212,29 @@ func main() {
 	}()
 
 	if scheme == "https" {
-		err = hs.ListenAndServeTLS(*tlsCert, *tlsKey)
+		err = hs.ServeTLS(ln, "", "")
 	} else {
-		err = hs.ListenAndServe()
+		err = hs.Serve(ln)
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
 	<-done
+}
+
+// checkWebhook refuses, at startup, an alert webhook that could never deliver
+// and a signing secret everyone can read in the example file. Alerts only fire
+// during an attack, so without this the mistake shows up in the one moment the
+// alert was for. The URL is not echoed: it often carries a credential.
+func checkWebhook(raw, secret string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("-alert-webhook must be an absolute http(s) URL")
+	}
+	if isPlaceholder(secret) {
+		return errors.New("the alert secret is still the placeholder from the example file; set your own")
+	}
+	return nil
 }
 
 func displayAddr(listen string) string {

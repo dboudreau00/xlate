@@ -145,7 +145,7 @@ Every shot below is the embedded console running the demo (`./demo/demo.ps1 -Min
 | `-tls-cert` / `-tls-key` | | serve HTTPS directly (both or neither) |
 | `-audit` | `xlate.audit.jsonl` | hash-chained audit trail (empty disables — not recommended) |
 | `-verify-audit FILE` | | verify a trail's hash chain and exit |
-| `-alert-webhook` | | URL to POST tripwire alerts to |
+| `-alert-webhook` | | absolute `http(s)` URL to POST tripwire alerts to |
 | `-alert-secret` | *(env `XLATE_ALERT_SECRET`)* | HMAC-SHA256 key for `X-Xlate-Signature` on alerts |
 | `-trip-threshold` | `5` | refused attempts tolerated per account; fires when **exceeded** (max 10000) |
 | `-trip-window` | `5m` | sliding window for counting refused attempts |
@@ -153,7 +153,7 @@ Every shot below is the embedded console running the demo (`./demo/demo.ps1 -Min
 | `-trip-mode` | `lock` | tripwire action: `lock` \| `freeze` \| `alert` |
 | `-trust-proxy` | `false` | trust first `X-Forwarded-For` hop (only behind a proxy that strips it) |
 
-Flags are validated at startup, so a typo fails fast instead of producing a quietly misconfigured server.
+Flags are validated at startup, so a typo fails fast instead of producing a quietly misconfigured server. The placeholder values in `deploy/xlate.env.example` are refused too. The port is taken before the state file and the trail are opened, so a second copy started by mistake stops without touching them.
 
 ## Data plane
 
@@ -566,9 +566,9 @@ Five suites, all in `package main`:
 
 - **Unit** (`translate_test.go`, `feature_test.go`, `query_test.go`, `array_test.go`, `array_root_test.go`) — the pure engine, array addressing, transforms, audit chain, tripwire.
 - **Validation** (`validate_test.go`, `api_test.go`, `methods_test.go`, `array_api_test.go`, `array_root_api_test.go`) — every field rule, and the whole REST surface driven in-process through `httptest`.
-- **Regression** (`regression_test.go`, `reject_audit_test.go`, `coverage_gap_test.go`) — one test per defect found in review, plus the paths the others missed, so none of it can come back quietly.
+- **Regression** (`regression_test.go`, `reject_audit_test.go`, `coverage_gap_test.go`, `deploy_test.go`) — one test per defect found in review, plus the paths the others missed, so none of it can come back quietly.
 - **Adversarial** (`adversarial_test.go`) — the data plane is reachable by a partner, not an operator, and field discovery walks whatever JSON they send. These treat that input as hostile: 5000-deep nesting, unbounded distinct keys across requests, control bytes and markup smuggled through JSON key escapes, auth on every route added late, delete-during-discovery, and the body cap after the `no_target` reordering.
-- **End-to-end** (`e2e_test.go`, `methods_e2e_test.go`, build tag `e2e`) — builds the binary, runs it as a real subprocess against a mock upstream, and checks the behaviour this README documents: the error table, audit tamper-evidence, signed alerts, tripwire lockout and re-arm, redirect relaying, and that no payload or credential reaches a log.
+- **End-to-end** (`e2e_test.go`, `methods_e2e_test.go`, `deploy_e2e_test.go` and the other `*_e2e_test.go` files, build tag `e2e`) — builds the binary, runs it as a real subprocess against a mock upstream, and checks the behaviour this README documents: the error table, audit tamper-evidence, signed alerts, tripwire lockout and re-arm, redirect relaying, and that no payload or credential reaches a log.
 - **Benchmarks** (`bench_test.go`) — the numbers in *Performance*.
 
 Plus `tutorial_verify_test.go` (build tag `tutorial`), which replays every step of [TUTORIAL.md](TUTORIAL.md) against a real server and prints the actual responses. Run `make docs-check` after changing anything user-visible; documentation that lies is worse than documentation that is missing.
