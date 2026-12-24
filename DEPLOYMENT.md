@@ -80,12 +80,12 @@ Put later changes to the flags in a drop-in, not in the unit file, so an upgrade
 ### With Docker
 
 ```sh
-docker build -t xlate:0.5.1 .
+docker build -t xlate:0.5.2 .
 (umask 077; echo "XLATE_ADMIN_TOKEN=$(openssl rand -hex 32)" > xlate.env)
 docker run -d --name xlate --restart unless-stopped --stop-timeout 310 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8080:8080 --env-file xlate.env \
-  -v xlate-data:/var/lib/xlate xlate:0.5.1
+  -v xlate-data:/var/lib/xlate xlate:0.5.2
 ```
 
 What each part is for:
@@ -100,7 +100,7 @@ What each part is for:
 To add a flag, repeat the default ones. Anything after the image name replaces them all:
 
 ```text
-... xlate:0.5.1 -listen :8080 -state /var/lib/xlate/state.json \
+... xlate:0.5.2 -listen :8080 -state /var/lib/xlate/state.json \
   -audit /var/lib/xlate/trail.jsonl -trust-proxy
 ```
 
@@ -114,8 +114,8 @@ sudo journalctl -u xlate --no-pager -o cat | tail -n 6
 ```
 
 ```text
-{"accounts":0,"ok":true,"uptime_sec":4,"version":"0.5.1"}
-2026/12/24 18:06:50 xlate 0.5.1 listening on 127.0.0.1:8080
+{"accounts":0,"ok":true,"uptime_sec":4,"version":"0.5.2"}
+2026/12/24 18:06:50 xlate 0.5.2 listening on 127.0.0.1:8080
 2026/12/24 18:06:50 admin ui: http://127.0.0.1:8080/admin/
 2026/12/24 18:06:50 state: /var/lib/xlate/state.json (0 accounts)
 2026/12/24 18:06:50 audit: /var/log/xlate/trail.jsonl (verify anytime: xlate -verify-audit /var/log/xlate/trail.jsonl)

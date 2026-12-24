@@ -4,6 +4,8 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-24
+
 ### Added
 
 - `admin.access` on the audit trail: the admin token was accepted from this address, one record per address and 10 minutes. Reading every credential used to leave no record.
