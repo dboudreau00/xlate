@@ -4,6 +4,8 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-24
+
 ### Added
 
 - Field maps can address a body that is itself a JSON array. A path that starts with `[]` (`[].sku`) maps the elements, in a POST, PUT or PATCH body and in any answer. It applies only where a row addresses the top level: without one, a bare request body is still `400 bad_json` and a bare answer is still relayed raw.
