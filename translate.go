@@ -24,9 +24,10 @@ const (
 // is a bare array is wrapped as {rootKey: [...]} so that it is just an array
 // like any other, and unwrapped on the way out. Nothing else can have this
 // name: it is a single 0xFF byte, encoding/json turns invalid UTF-8 in an
-// object key into U+FFFD, and a path must be valid UTF-8 to be saved. (NUL
-// would not do, {"\u0000":1} is valid JSON.) It never reaches a log, a warning
-// or a response: pathName and elemName show it as the [] it was written with.
+// object key into U+FFFD, queryPayload refuses a parameter name that is not
+// valid UTF-8, and a path must be valid UTF-8 to be saved. (NUL would not do,
+// {"\u0000":1} is valid JSON.) It never reaches a log, a warning or a
+// response: pathName and elemName show it as the [] it was written with.
 const rootKey = "\xff"
 
 // pathName is a path as a person should read it.

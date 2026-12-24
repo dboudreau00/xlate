@@ -51,7 +51,7 @@ At startup xlate uses the first of these that is set:
 
 ```text
 $ ./xlate -listen :8080
-2026/10/25 21:25:27 xlate 0.5.1 listening on :8080
+2026/10/25 21:25:27 xlate 0.5.2 listening on :8080
 2026/10/25 21:25:27 admin ui: http://localhost:8080/admin/
 2026/10/25 21:25:27 state: xlate.state.json (0 accounts)
 2026/10/25 21:25:27 audit: xlate.audit.jsonl (verify anytime: xlate -verify-audit xlate.audit.jsonl)
@@ -141,7 +141,7 @@ Every shot below is the embedded console running the demo (`./demo/demo.ps1 -Min
 | `-state` | `xlate.state.json` | state file path |
 | `-admin-token` | *(env `XLATE_ADMIN_TOKEN`, else generated per run)* | control-plane credential; a pinned value must be 16-512 printable ASCII characters or startup fails |
 | `-log-size` | `500` | activity ring buffer entries |
-| `-max-body` | `2097152` | request/response body cap (bytes, min 1024) |
+| `-max-body` | `2097152` | request/response body cap (bytes, 1024 to 1073741824) |
 | `-tls-cert` / `-tls-key` | | serve HTTPS directly (both or neither) |
 | `-audit` | `xlate.audit.jsonl` | hash-chained audit trail (empty disables — not recommended) |
 | `-verify-audit FILE` | | verify a trail's hash chain and exit |
@@ -163,6 +163,8 @@ Pipeline: method check → tripwire gate → authenticate → rate limit → val
 
 The body of a POST, PUT or PATCH must be exactly one JSON object (or, where a row addresses one, one JSON array: see [Top-level arrays](#top-level-arrays)) — trailing bytes after it are refused rather than silently dropped, so xlate and the destination can never read the same request two different ways. Correlation headers are checked for length and header-safety before they are forwarded.
 
+An answer is translated when its body is one JSON object (or an array a row addresses), whatever its `Content-Type` says. Many frameworks send JSON as `text/plain` or `text/html`, or with no label. The label is relayed as it came, and an answer without one goes out as `application/json`. A byte order mark in front of the JSON is dropped. Any other body is relayed byte for byte, and so is one with bytes that are not UTF-8, which translating would damage.
+
 Errors are a stable envelope: `{"error": "<human>", "code": "<machine>"}`.
 
 | Status | `code` | Meaning |
@@ -182,7 +184,7 @@ Errors are a stable envelope: `{"error": "<human>", "code": "<machine>"}`.
 | `502` | `no_target` / `upstream_failed` / `upstream_read` / `upstream_oversize` / `bad_target` / `upstream_invalid` | destination problems (detail in logs only); `upstream_invalid` is a response refused by strict transforms or by the [array](#arrays) rules |
 | `500` | `internal` | encode failure or recovered panic |
 
-Every route answers with this envelope, including unknown paths and wrong methods.
+Every route answers with this envelope, including unknown paths and wrong methods. The exceptions are redirects (`/` and `/admin` lead to the console, and a path that contains `//` or `..` leads to its cleaned form) and the plain-text error that Go's HTTP server sends for a request it will not read (malformed, or more than 64 KiB of headers).
 
 ### Methods
 
@@ -205,7 +207,7 @@ A side may send POST unless the account grants it more. Set `inbound_methods` on
 - A pair applies to a parameter of that name. With `{"a": "payment_id", "b": "payment_proof"}`, `?payment_id=1` from A reaches B as `?payment_proof=1`. A dotted name addresses the same nested field it does in a body (`customer.id` and `party.ref`), and a date transform converts the value. Swapped pairs, collisions and **drop unmapped** behave as they do for a body. An emptied container produces no parameter, so, unlike in a body, no container name crosses.
 - Values are strings. A repeated name (`id=1&id=2`) crosses as a list and is renamed whole; a transform needs a single value. A name with brackets (`filter[status]`) or an empty segment is not addressable by a pair, so it passes through unmapped, or is dropped under **drop unmapped**.
 - The destination's `target_url` may carry a query of its own (`https://b.example/api?key=...`). Translated parameters are appended after it, and it is sent byte for byte. A parameter with the name of one the target fixes, in any letter case, is refused with `400`: the target's value always wins, so a partner cannot replace a credential you put there.
-- Also refused with `400 validation_failed`: a body on GET or DELETE, a query over 8 KiB or 100 values, a malformed one (`%zz`, `;` as a separator), and `a=1&a.b=2`, where one name is both a value and the parent of another.
+- Also refused with `400 validation_failed`: a body on GET or DELETE, a query over 8 KiB or 100 values, a malformed one (`%zz`, `;` as a separator), a parameter name that is not valid UTF-8 (`%FF`), and `a=1&a.b=2`, where one name is both a value and the parent of another.
 - **Always strict.** A value that cannot be converted refuses the request with `422 transform_failed`, whatever `strict_transforms` says, and nothing is forwarded. A filter that fails to convert and travels on raw can be ignored by the destination, which widens what a GET returns or what a DELETE removes. The response leg follows the account's setting, as for every method.
 
 ```sh
@@ -313,7 +315,7 @@ All under `Authorization: Bearer <admin token>`:
 | `GET/POST/DELETE /api/admin/accounts/{id}/discover` | read / open-close / clear field discovery |
 | `GET /healthz` | unauthenticated liveness |
 
-Blank token fields on `PUT` retain stored values. An omitted `enabled` retains the stored value too (and enables on create) — the same rule: omission must never silently flip a live account. To intentionally **clear** an outbound token (forward without `Authorization`), send the literal string `none` — unambiguous, since real tokens have a 16-character minimum; the console does this when you empty the field. `discover_until` in a document is ignored: the discovery window is opened and closed only by its own route, which audits it. Account IDs are immutable (`^[a-z0-9][a-z0-9_-]{0,62}$`); the path is authoritative. All mutations are audited, **including rejected ones**.
+Blank token fields on `PUT` retain stored values. An omitted `enabled`, `drop_unmapped`, `strict_transforms`, `rate_limit_per_min` or `inbound_methods` retains the stored value too (on create, an omitted `enabled` means enabled). The rule is the same for all of them: omission must never silently flip a live account. To intentionally **clear** an outbound token (forward without `Authorization`), send the literal string `none`. It is unambiguous, since real tokens have a 16-character minimum, and the console does this when you empty the field. `discover_until` in a document is ignored: the discovery window is opened and closed only by its own route, which audits it. Account IDs are immutable (`^[a-z0-9][a-z0-9_-]{0,62}$`); the path is authoritative. All mutations are audited, **including rejected ones**.
 
 Admin-plane statuses: `400 validation_failed`, `401 unauthorized`, `404 not_found`, `405 method_not_allowed`, `409 already_exists`, `500 internal` when the change could not be saved (it is rolled back, and the reason is in the server log after `STATE WRITE FAILED`).
 
@@ -349,6 +351,7 @@ $ curl -sX POST localhost:8080/api/admin/accounts -H "Authorization: Bearer $TOK
 | `*.inbound_token` / `*.outbound_token` | 16–512 chars, printable non-space ASCII (they are written into an `Authorization` header) |
 | `*.inbound_methods` | list of `GET`, `POST`, `PUT`, `PATCH`, `DELETE` (case-insensitive, no duplicates, at most 16 entries); omitted means POST only; omitted or empty on `PUT` keeps the stored list |
 | `timeout_sec` | 1–300; `0`/omitted takes the default of 15. Out of range is refused, not clamped |
+| `drop_unmapped` | boolean, off by default; omitted on `PUT` keeps the stored value |
 | `strict_transforms` | boolean, off by default; omitted on `PUT` keeps the stored value |
 | `rate_limit_per_min` | integer 0–1 000 000; `0`/omitted means no limit; omitted on `PUT` keeps the stored value |
 | `map` | ≤ 500 pairs; both sides required per row; no duplicate or parent/child paths per side; array rows pair one array with one array (see [Arrays](#arrays)) |
@@ -372,7 +375,7 @@ curl localhost:8080/api/admin/accounts/contoso/discover -H "Authorization: Beare
 {"path": "lineItems[].sku",    "types": ["string"], "count": 1, "mappable": true}
 ```
 
-The response also carries `suggest`, a set of starter mapping rows built from the mappable paths. Shapes appear on the activity log entry too.
+The response also carries `suggest`, a set of starter mapping rows built from the mappable paths. Shapes appear on the activity log entry too, until the window ends.
 
 In the console, the account editor has a **Field discovery** card: start or stop the window, see every observed path with its type and how often it arrived, and click **Add pair** to drop one straight into the field map with the other side left blank to fill in. Paths a map cannot address (containers, collapsed identifier maps, arrays themselves, and names that contain a dot) are listed but marked *not mappable*.
 
@@ -381,7 +384,7 @@ Arrays are walked, because a map can address their elements: the fields of an ar
 It records **paths and types, never values**. That distinction is the whole design: field names are schema, field values are the payment identifiers and PII this gateway exists to pass through without reading. *Bodies are never captured* stays true. Three further guards, because the input is partner-controlled:
 
 - **Off by default and time-boxed** (24 h ceiling). It expires on its own, so nobody leaves it on and forgets.
-- **In memory only.** Observations never reach the audit trail or the state file, so they cannot outlive the process or land in a backup. Closing the window forgets them.
+- **In memory only.** Observations never reach the audit trail or the state file, so they cannot outlive the process or land in a backup. They end with the window, whether you close it or it runs out, so read them while it is open.
 - **Identifier-keyed objects are collapsed, not enumerated.** JSON like `{"balances":{"cust-91@example.com":…}}` puts data in the key position; an object with more than 64 sibling keys is recorded as `balances.{*}` instead. That threshold is a heuristic and the trade-off is real — set it lower and ordinary wide records (40-field payment objects are common) collapse to nothing useful. The residual case is covered by the other two guards.
 
 The `no_target` check runs *after* decoding so an unwired account still yields its schema: a request you cannot forward is still one you can learn field names from. Opening and closing the window is audited (`account.discover`).
@@ -398,7 +401,7 @@ The activity ring answers *what just happened* and holds only the last `-log-siz
 
 ## Audit trail
 
-Append-only JSONL at `-audit`, opened `0600`. Records are **hash-chained**: each carries `prev` (the prior record's hash) and `hash` (SHA-256 over its own canonical serialization). Insertion, deletion, edit, or reorder breaks the chain from that point forward:
+Append-only JSONL at `-audit`, mode `0600`. Records are **hash-chained**: each carries `prev` (the prior record's hash) and `hash` (SHA-256 over its own canonical serialization). A record that is edited, inserted, reordered, or removed from the start or the middle breaks the chain from that point forward:
 
 ```sh
 xlate -verify-audit /var/log/xlate/trail.jsonl
@@ -407,15 +410,17 @@ xlate -verify-audit /var/log/xlate/trail.jsonl
 
 Extra text after a record, or a field xlate does not write, fails verification too.
 
-Restarts extend the chain (the tail is recovered on open), so one file spans process lifetimes. Security-relevant events (`tripwire.*`, `account.*`, `alert.*`, `server.*`, denials) are on disk (fsynced) before the request moves on, and concurrent ones share an fsync; routine `ingest.ok` records are written without one and rely on the OS.
+Restarts extend the chain (the tail is recovered on open), so one file spans process lifetimes. Security-relevant events (`tripwire.*`, `account.*`, `alert.*`, `server.*`, `admin.*`, denials) are on disk (fsynced) before the request moves on, and concurrent ones share an fsync; routine `ingest.ok` records are written without one and rely on the OS.
 
-Events: `server.start/stop/panic`, `account.create/update/delete/rotate/frozen/rejected`, `ingest.ok/denied/blocked/error/rejected/limited`, `tripwire.trip/reset`, `alert.sent/failed`. Ingest records carry metadata only (account, direction, method, ip, sizes, applied/warning counts, upstream status). `ingest.error` also covers an answer that arrived and could not be relayed (cut off, over `-max-body`, or not a final status), because the destination may have acted on that request. `account.create` and `account.update` list the methods each side may send, so widening a side to DELETE shows on the trail itself. **Bodies are never captured** — this traffic routinely carries payment identifiers and PII — and **token values never appear**; rotation logs the slot, not the secret.
+Events: `server.start/stop/panic`, `account.create/update/delete/rotate/frozen/rejected`, `ingest.ok/denied/blocked/error/rejected/limited`, `tripwire.trip/reset`, `alert.sent/failed`, `admin.access/denied`. Ingest records carry metadata only (account, direction, method, ip, sizes, applied/warning counts, upstream status). `ingest.error` also covers an answer that arrived and could not be relayed (cut off, over `-max-body`, or not a final status), because the destination may have acted on that request. `account.create` and `account.update` list the methods each side may send, so widening a side to DELETE shows on the trail itself. **Bodies are never captured** (this traffic routinely carries payment identifiers and PII) and **token values never appear**; rotation logs the slot, not the secret.
 
 `account.rejected` records a refused admin mutation: method, path, ip, a `reason` (`unknown_field` / `invalid_field` / `bad_request`) and the offending field **names**. Never values — an unknown field is very often a typo'd credential field with a live credential in it (`inbound_tokenn`), and that is exactly what must not reach a log. Names are stripped of control characters and length-bounded so a client-chosen key cannot forge a log line.
 
+`admin.access` records that the admin token was accepted, with the source address. Reading the accounts returns every credential and changes nothing, so this is the only record a stolen token leaves if it is only used to read. Each address gets one record per 10 minutes, because the console polls every few seconds.
+
 The trail is never rotated by xlate and must never be truncated under it. [DEPLOYMENT.md](DEPLOYMENT.md#10-keep-the-audit-trail-in-hand) has the way to rotate it.
 
-Tamper-evidence is not tamper-*proofing*: an attacker with write access and the code can rebuild the chain. It reliably catches casual edits and truncation; for stronger guarantees, ship the trail off-host (it's line-oriented JSONL — any log shipper works) and compare tails.
+Tamper-evidence is not tamper-*proofing*. The chain cannot show that the newest records were removed, because what is left is a shorter chain that verifies. Nor can it show that someone with write access and the code replaced the whole file. Against both, note the count and the tail that the verifier prints, and keep them off the host: until you rotate the file, the count never goes down and that tail stays in it. For stronger guarantees, ship the trail off-host as it is written (it is line-oriented JSONL, so any log shipper works) and compare tails.
 
 ## Tripwire & alerts
 
@@ -472,10 +477,13 @@ Two consequences worth knowing before you deploy:
 ## Security posture
 
 - Token comparisons are constant-time over SHA-256 digests.
-- Tokens are stored **plaintext** in the state file (outbound credentials must be reversible; inbound/admin follow for simplicity). Mitigate with file perms (`0600`) and host controls; hashing inbound + admin tokens is on the roadmap.
+- Tokens are stored **plaintext** in the state file (outbound credentials must be reversible; inbound/admin follow for simplicity). Mitigate with file perms (`0600`) and host controls. If the state file or the trail has a looser mode when xlate starts, as a restored copy can, it is set back to `0600` with a line in the log. Hashing inbound and admin tokens is on the roadmap.
 - Handler panics are recovered to a clean `500`; the stack goes to the server log and audit trail, never the wire. Upstream failure detail (internal topology) likewise stays in logs.
 - Client IPs come from the socket peer. `-trust-proxy` opts into the first `X-Forwarded-For` hop — only enable behind a proxy that replaces client-supplied XFF, because this value feeds tripwire forensics. Only an IP address is accepted from it. Anything else falls back to the socket peer.
 - Neither outbound client follows redirects: a 3xx from a destination is relayed to the caller, and one from the alert webhook counts as a failed delivery, so `X-Xlate-Signature` and the alert body never reach a `Location` target. Whole-request reads are bounded (`ReadTimeout` 30s) so a client that declares a body and stalls cannot hold a connection.
+- Writes are bounded as well. A response goes out 64 KiB at a time, and a client that does not take a piece within 60 seconds is cut off. One that keeps reading, at about 10 kB a second or more, still gets the whole body, and the time a destination takes to answer does not count.
+- The request line and headers may take 64 KiB together. What the activity log keeps of a request nobody has authenticated is cut to a few dozen characters.
+- Every response behind the admin token, and the `401` without it, says `Cache-Control: no-store`, because account documents carry every credential.
 - Errors from failed forwards are redacted to `scheme://host` before they reach the activity log or the audit trail, because a target URL can carry a credential in its query string. The query a GET or DELETE appends is covered too: the full request URL is redacted first, so none of it is left behind.
 - The method that is forwarded is picked from a fixed set of five, never from the request's own text, and override headers and parameters are not honoured. The caller of a GET or DELETE adds only percent-encoded query parameters: scheme, host and path stay the operator's, and a parameter that collides with one the target URL fixes is refused. Unmapped parameters pass through like unmapped fields, so grant GET or DELETE together with **drop unmapped**.
 - The forwarding client honours `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. For `https://` targets a proxy only sees a tunnel; for `http://` targets it sees the outbound bearer token and the body. Keep those variables unset unless you mean to route egress through a proxy you trust.
@@ -492,11 +500,12 @@ Two consequences worth knowing before you deploy:
 **[DEPLOYMENT.md](DEPLOYMENT.md)** is the full guide, from an empty server to upgrades and restores. In short, with Docker:
 
 ```sh
-docker build -t xlate:0.5.1 .
+docker build -t xlate:0.5.2 .
 (umask 077; echo "XLATE_ADMIN_TOKEN=$(openssl rand -hex 32)" > xlate.env)
 docker run -d --name xlate --restart unless-stopped --stop-timeout 310 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8080:8080 --env-file xlate.env \
-  -v xlate-data:/var/lib/xlate xlate:0.5.1
+  -v xlate-data:/var/lib/xlate xlate:0.5.2
 ```
 
 `xlate.env` is where you read the token you sign in with. xlate never prints a token you set. The port is on loopback only, so put TLS in front of it.
@@ -541,7 +550,7 @@ One process, three parts. The **data plane** (`/t/{account}/{a2b|b2a}`) runs eve
 ### Known limitations
 
 - Single node. Two instances behind a balancer each enforce rate limits on their own.
-- The audit trail is tamper-evident, not tamper-proof. Someone with write access and the code can rebuild the chain, so ship the trail off-host and compare tails for a stronger guarantee.
+- The audit trail is tamper-evident, not tamper-proof. The newest records can be removed without breaking the chain, and someone with write access and the code can rebuild it, so ship the trail off-host and compare tails for a stronger guarantee.
 - Target URLs are admin-supplied and unrestricted, so an untrusted admin is an SSRF primitive. Egress-filter the host.
 - Unknown accounts answer `404` before the tripwire, so account IDs can be probed without being counted.
 - Past a few thousand requests a second (about 4,000 in the benchmark above) more callers add latency, not throughput. Cap concurrency in front.
@@ -554,12 +563,12 @@ Enum/type value transforms, arrays of scalars and arrays inside arrays, forwardi
 
 ## Layout
 
-Flat `package main` on purpose at this size — `translate.go` (pure engine), `transform.go` (date fx), `validate.go` (request decoding + field rules), `discover.go` (payload shape capture), `methods.go` (the methods a side may send), `query.go` (a query string as the payload of a GET or DELETE), `store.go` (state + persistence), `server.go` (HTTP), `ringlog.go` (live ops view), `stats.go` (node counters), `ratelimit.go` (the per-account limit), `root.go` (bodies that are themselves an array), `audit.go` (chained trail + verifier), `alerts.go` (tripwire + webhook), `main.go`, `web/admin.html` (embedded). `demo/` is scaffolding, not shipped code; its mock destination is a separate module.
+Flat `package main` on purpose at this size: `translate.go` (pure engine), `transform.go` (date fx), `validate.go` (request decoding + field rules), `discover.go` (payload shape capture), `methods.go` (the methods a side may send), `query.go` (a query string as the payload of a GET or DELETE), `store.go` (state + persistence), `server.go` (HTTP), `http2.go` and `http2_old.go` (the HTTP/2 write bound, and its stand-in for a Go older than 1.24), `ringlog.go` (live ops view), `stats.go` (node counters), `ratelimit.go` (the per-account limit), `root.go` (bodies that are themselves an array), `audit.go` (chained trail + verifier), `alerts.go` (tripwire + webhook), `main.go`, `web/admin.html` (embedded). `demo/` is scaffolding, not shipped code; its mock destination is a separate module.
 
 ## Testing
 
 ```sh
-make check    # gofmt + vet + race tests + end-to-end   (what CI gates on)
+make check    # gofmt + vet + race tests + end-to-end + tutorial replay (what CI gates on)
 make test     # unit, validation and regression tests
 make e2e      # builds the binary and drives it as a subprocess
 make cover    # coverage summary

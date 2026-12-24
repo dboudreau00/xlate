@@ -18,8 +18,9 @@ import (
 // AuditRecord is one line of the append-only JSONL audit trail. Records
 // are hash-chained: Hash = SHA-256 over the record serialized with Hash
 // empty, and Prev carries the previous record's Hash (genesis: 64 zeros).
-// Any insertion, deletion, edit, or reorder breaks the chain from that
-// point forward, detectable with -verify-audit.
+// An insertion, edit, reorder, or a deletion anywhere but at the end breaks
+// the chain from that point forward, detectable with -verify-audit. Records
+// cut off the end leave a shorter chain that verifies.
 //
 // The trail never contains payload bodies or token values — translated
 // traffic routinely carries payment identifiers and PII, and credentials
@@ -47,7 +48,8 @@ func criticalEvent(event string) bool {
 		strings.HasPrefix(event, "server."),
 		event == "ingest.denied",
 		event == "ingest.blocked",
-		event == "admin.denied":
+		event == "admin.denied",
+		event == "admin.access":
 		return true
 	}
 	return false
@@ -98,6 +100,7 @@ func OpenAudit(path string) (*AuditLog, error) {
 	if err != nil {
 		return nil, err
 	}
+	ownerOnly(path)
 	a := &AuditLog{f: f, prev: genesisHash}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)

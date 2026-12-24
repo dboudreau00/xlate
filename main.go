@@ -26,7 +26,12 @@ import (
 	"time"
 )
 
-const version = "0.5.1"
+const version = "0.5.2"
+
+// maxBodyCeiling is the most -max-body may be. A message is held in memory, so
+// a larger cap is a mistake, and near the top of int64 the limit on an answer
+// (one byte more) overflowed and every answer was relayed empty.
+const maxBodyCeiling = 1 << 30
 
 //go:embed web/admin.html
 var adminHTML []byte
@@ -84,8 +89,8 @@ func main() {
 	if *tripMode == "lock" && *tripLock <= 0 {
 		log.Fatalf("-trip-lock must be positive in mode lock (got %s)", *tripLock)
 	}
-	if *maxBody < 1024 {
-		log.Fatalf("-max-body must be at least 1024 bytes (got %d)", *maxBody)
+	if *maxBody < 1024 || *maxBody > maxBodyCeiling {
+		log.Fatalf("-max-body must be between 1024 and %d bytes (got %d)", int64(maxBodyCeiling), *maxBody)
 	}
 	if *logSize < 1 {
 		log.Fatalf("-log-size must be at least 1 (got %d)", *logSize)
@@ -247,7 +252,7 @@ func displayAddr(listen string) string {
 // newHTTPServer is the listener configuration, separate from main so a
 // test can run the real timeouts against the real handler chain.
 func newHTTPServer(addr string, h http.Handler) *http.Server {
-	return &http.Server{
+	hs := &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -258,11 +263,16 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		// not cancel a running handler, so slow upstreams are unaffected.
 		ReadTimeout: 30 * time.Second,
 		IdleTimeout: 120 * time.Second,
-		// No WriteTimeout: the handler blocks on the upstream call,
-		// which is already bounded by the per-account timeout.
+		// The default is 1 MiB, and the request line counts towards it. The
+		// longest query taken is 8 KiB and the longest token 512 bytes.
+		MaxHeaderBytes: 64 << 10,
+		// No WriteTimeout: it would run while the handler waits on the
+		// upstream call. Writes have a deadline of their own, see armWrite.
 		//
 		// Pinned rather than inherited: this carries bearer credentials,
 		// and a future change to Go's default must not quietly lower it.
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 	}
+	boundHTTP2Writes(hs)
+	return hs
 }

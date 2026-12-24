@@ -61,7 +61,7 @@ curl -s $XL/healthz
 ```
 
 ```json
-{"ok":true,"version":"0.5.1","accounts":0,"uptime_sec":3}
+{"ok":true,"version":"0.5.2","accounts":0,"uptime_sec":3}
 ```
 
 > Without `XLATE_ADMIN_TOKEN`, xlate generates a token and prints it at startup. That is fine for a first look, but it changes on every restart — pin it once you're doing anything real.
@@ -198,7 +198,7 @@ curl -s -X PUT $XL/api/admin/accounts/acme \
   }' > /dev/null
 ```
 
-> **`PUT` replaces the document.** Send the whole thing, not a patch. Two fields are forgiving: blank token fields keep their stored values (so you can't wipe credentials by omission), and an omitted `enabled` keeps its stored value. Everything else is replaced by what you send.
+> **`PUT` replaces the document.** Send the whole thing, not a patch. The settings that could hurt a live account are forgiving. A token that is blank or left out keeps its stored value, so you can't wipe a credential by omission. So do `enabled`, `drop_unmapped`, `strict_transforms`, `rate_limit_per_min` and a side's `inbound_methods` when you leave them out. Everything else, `target_url` and `map` included, is replaced by what you send.
 
 ## 5. Send a real request
 
@@ -516,7 +516,7 @@ Now tamper with it — change any character in the middle of the file — and re
 audit verification FAILED: line 7 (seq 7): record tampered — hash mismatch
 ```
 
-Each record hashes itself plus its predecessor, so an edit, deletion, reorder or insertion breaks the chain from that point on. Restarts extend the same chain rather than starting a new one.
+Each record hashes itself plus its predecessor, so an edit, an insertion, a reorder or a record missing before the end breaks the chain from that point on. Records missing at the end do not show, because a shorter chain is still a chain: that is what the count is for. Restarts extend the same chain rather than starting a new one.
 
 Look at what's in there:
 
@@ -572,7 +572,7 @@ Rejections are also written to the audit trail as `account.rejected` with the of
 - **Pin the admin token** (`XLATE_ADMIN_TOKEN`) and put xlate behind TLS — either `-tls-cert`/`-tls-key` or a terminating proxy. Tokens are bearer credentials in plaintext on the wire otherwise.
 - **The state file contains credentials in plaintext.** It's written `0600`; keep it on a disk you control and out of version control (the shipped `.gitignore` already excludes it).
 - **Enable alerts**: `-alert-webhook` plus `-alert-secret`. An unsigned webhook is spoofable, which defeats the point of a security signal.
-- **Ship the audit trail off-host.** It's line-oriented JSONL, so any log shipper works. Tamper-evidence catches edits and truncation, but an attacker with write access and the source can rebuild the chain; comparing tails off-host is what makes it strong.
+- **Ship the audit trail off-host.** It's line-oriented JSONL, so any log shipper works. The chain shows edits, but not that the newest records were cut off, and an attacker with write access and the source can rebuild it. Comparing the count and the tail off-host is what makes it strong.
 - **Only turn on `-trust-proxy` if a proxy in front replaces client-supplied `X-Forwarded-For`.** That value feeds tripwire forensics, and it's attacker-controlled otherwise.
 - **Put a rate limiter in front, and cap concurrency** where latency stops being acceptable (one instance levelled off near 4 000 req/s on an i9; see *Performance* in the README). A partner that should be held to a quota gets `"rate_limit_per_min"` on its account. The tripwire is an anomaly detector, not a rate limiter, and every refused request still costs an audit fsync (concurrent requests share one; see *Performance* in the README).
 - **Target URLs are unrestricted by design**, so admin access implies SSRF reach. Egress-filter if untrusted people can reach the control plane.

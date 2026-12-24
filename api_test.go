@@ -495,6 +495,30 @@ func TestAPIEnabledOmissionSemantics(t *testing.T) {
 	})
 }
 
+// drop_unmapped decides which fields reach the other party. A PUT that leaves
+// it out used to turn it off.
+func TestAPIDropUnmappedOmissionSemantics(t *testing.T) {
+	ts := newAPI(t)
+	if a := mustCreate(t, ts, map[string]any{"id": "open"}); a["drop_unmapped"] != false {
+		t.Errorf("omitted on create: want false, got %v", a["drop_unmapped"])
+	}
+	mustCreate(t, ts, map[string]any{"id": "d", "drop_unmapped": true})
+	for _, step := range []struct {
+		doc  map[string]any
+		want bool
+	}{
+		{map[string]any{"name": "renamed"}, true},
+		{map[string]any{"drop_unmapped": false}, false},
+		{map[string]any{"name": "again"}, false},
+		{map[string]any{"drop_unmapped": true}, true},
+	} {
+		r := admin(t, ts, "PUT", "/api/admin/accounts/d", step.doc)
+		if r.status != 200 || r.json(t)["drop_unmapped"] != step.want {
+			t.Errorf("PUT %v: want drop_unmapped %v, got %d %s", step.doc, step.want, r.status, r.body)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Data plane validation
 
@@ -572,6 +596,108 @@ func TestAPIIngestValidation(t *testing.T) {
 			t.Errorf("want 404/bad_direction, got %d: %s", r.status, r.body)
 		}
 	})
+}
+
+// Each side has its own token, and it opens that side's direction only.
+func TestAPIOtherSidesTokenIsRefused(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	mustCreate(t, ts, mtDoc("duo", a, b, nil, nil))
+	for _, tc := range []struct{ dir, wrong, right string }{
+		{"a2b", mtBIn, mtAIn},
+		{"b2a", mtAIn, mtBIn},
+	} {
+		r := call(t, ts, "POST", "/t/duo/"+tc.dir, tc.wrong, `{}`)
+		if r.status != 401 || r.json(t)["code"] != "auth_invalid" {
+			t.Errorf("%s with the other side's token: want 401 auth_invalid, got %d %s", tc.dir, r.status, r.body)
+		}
+		if n := a.hits() + b.hits(); n != 0 {
+			t.Fatalf("%s: a refused request was forwarded", tc.dir)
+		}
+	}
+	for dir, tok := range map[string]string{"a2b": mtAIn, "b2a": mtBIn} {
+		if r := call(t, ts, "POST", "/t/duo/"+dir, tok, `{}`); r.status != 200 {
+			t.Errorf("%s with its own token: want 200, got %d %s", dir, r.status, r.body)
+		}
+	}
+}
+
+func TestAPIDisabledAccountForwardsNothing(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	doc := mtDoc("duo", a, b, nil, nil)
+	doc["enabled"] = false
+	mustCreate(t, ts, doc)
+	for dir, tok := range map[string]string{"a2b": mtAIn, "b2a": mtBIn} {
+		r := call(t, ts, "POST", "/t/duo/"+dir, tok, `{}`)
+		if r.status != 403 || r.json(t)["code"] != "account_disabled" {
+			t.Errorf("%s: want 403 account_disabled, got %d %s", dir, r.status, r.body)
+		}
+	}
+	if n := a.hits() + b.hits(); n != 0 {
+		t.Errorf("a disabled account forwarded %d requests", n)
+	}
+}
+
+// What an answer is called does not decide whether it is translated: a
+// framework's default label, or none, let one through in the destination's own
+// field names.
+func TestAPIAnswersAreTranslatedWhateverTheirLabel(t *testing.T) {
+	const object, translated = `{"payment_proof":"P-1","extra":1}`, `{"extra":1,"payment_id":"P-1"}`
+	var ct, reply string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["Content-Type"] = nil // keeps net/http from guessing one
+		if ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		_, _ = io.WriteString(w, reply)
+	}))
+	defer up.Close()
+	ts := newAPI(t)
+	doc := func(id string, more map[string]any) string {
+		d := map[string]any{"id": id, "b": map[string]any{"target_url": up.URL}, "map": []map[string]any{
+			{"a": "payment_id", "b": "payment_proof"},
+			{"a": "paid_at", "b": "paid_epoch", "transform": map[string]any{"kind": "date", "a_format": "rfc3339", "b_format": "unix"}}}}
+		for k, v := range more {
+			d[k] = v
+		}
+		return sideToken(mustCreate(t, ts, d), "a")
+	}
+	tok := doc("plain", nil)
+	strict := doc("strict", map[string]any{"strict_transforms": true})
+	list := doc("list", map[string]any{"map": []map[string]any{{"a": "[].sku", "b": "[].code"}}})
+
+	const html = "<!doctype html>\n<p>{\"payment_proof\": \"P-1\"}</p>\n"
+	// "Montréal" in ISO 8859-1: the decoder would turn the byte into U+FFFD.
+	const latin1 = `{"payment_proof":"P-1","city":"Montr` + "\xe9" + `al"}`
+	for name, tc := range map[string]struct {
+		id, tok, ct, reply string
+		want, wantCT       string
+	}{
+		"no label":             {"plain", tok, "", object, translated, "application/json"},
+		"Go's default":         {"plain", tok, "text/plain; charset=utf-8", object, translated, "text/plain; charset=utf-8"},
+		"PHP's default":        {"plain", tok, "text/html; charset=UTF-8", " \n" + object, translated, "text/html; charset=UTF-8"},
+		"a list, by its row":   {"list", list, "text/plain", `[{"code":"s1"}]`, `[{"sku":"s1"}]`, "text/plain"},
+		"a list without a row": {"plain", tok, "text/plain", `[{"payment_proof":"P-1"}]`, `[{"payment_proof":"P-1"}]`, "text/plain"},
+		"a byte order mark":    {"plain", tok, "application/json", "\xef\xbb\xbf" + object, translated, "application/json"},
+		"not UTF-8":            {"plain", tok, "text/plain; charset=iso-8859-1", latin1, latin1, "text/plain; charset=iso-8859-1"},
+		"not UTF-8, as JSON":   {"plain", tok, "application/json", latin1, latin1, "application/json"},
+		"HTML":                 {"plain", tok, "text/html", html, html, "text/html"},
+		"text like an object":  {"plain", tok, "text/plain", "{payment_proof}", "{payment_proof}", "text/plain"},
+		"more than one object": {"plain", tok, "text/plain", object + object, object + object, "text/plain"},
+	} {
+		ct, reply = tc.ct, tc.reply
+		r := call(t, ts, "POST", "/t/"+tc.id+"/a2b", tc.tok, `{}`)
+		if r.status != 200 || string(r.body) != tc.want || r.hdr.Get("Content-Type") != tc.wantCT {
+			t.Errorf("%s: got %d %q as %q, want %q as %q", name, r.status, r.body, r.hdr.Get("Content-Type"), tc.want, tc.wantCT)
+		}
+	}
+
+	// Being translated, it is also held to the account's strictness.
+	ct, reply = "", `{"paid_epoch":"soon"}`
+	if r := call(t, ts, "POST", "/t/strict/a2b", strict, `{}`); r.status != 502 || r.json(t)["code"] != "upstream_invalid" {
+		t.Errorf("strict: want 502 upstream_invalid, got %d %s", r.status, r.body)
+	}
 }
 
 func TestAPIDryRunValidation(t *testing.T) {
@@ -666,9 +792,17 @@ func TestAPIAdminAuthGuardsEveryControlRoute(t *testing.T) {
 		if r.status != 401 {
 			t.Errorf("%s %s: want 401 without a token, got %d", tc.method, tc.path, r.status)
 		}
+		if cc := r.hdr.Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("%s %s: 401 with Cache-Control %q, want no-store", tc.method, tc.path, cc)
+		}
 		r = call(t, ts, tc.method, tc.path, "wrong-token", nil)
 		if r.status != 401 {
 			t.Errorf("%s %s: want 401 with a bad token, got %d", tc.method, tc.path, r.status)
+		}
+		// With the token, whatever the outcome: these carry every credential.
+		r = admin(t, ts, tc.method, tc.path, nil)
+		if cc := r.hdr.Get("Cache-Control"); r.status == 401 || cc != "no-store" {
+			t.Errorf("%s %s: %d with Cache-Control %q, want no-store", tc.method, tc.path, r.status, cc)
 		}
 	}
 }

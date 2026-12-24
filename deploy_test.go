@@ -354,40 +354,72 @@ func TestUnusableAnswersAreOnTheTrail(t *testing.T) {
 
 // Every account talks to one host, and net/http keeps two idle connections per
 // host by default, so concurrent traffic reconnected on nearly every request.
+// Then a cap of 100 across all hosts did the same to several busy ones: what
+// went idle past it was closed, and the next burst had to dial again.
 func TestUpstreamConnectionsAreReused(t *testing.T) {
-	var opened atomic.Int64
-	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		time.Sleep(2 * time.Millisecond)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{}`)
-	}))
-	up.Config.ConnState = func(_ net.Conn, st http.ConnState) {
-		if st == http.StateNew {
-			opened.Add(1)
-		}
-	}
-	up.Start()
-	defer up.Close()
-
-	ts := newAPI(t)
-	acct := mustCreate(t, ts, map[string]any{"id": "x", "b": map[string]any{"target_url": up.URL}})
-	tok := sideToken(acct, "a")
-	const workers, each = 16, 20
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < each; j++ {
-				if r := call(t, ts, "POST", "/t/x/a2b", tok, `{"k":1}`); r.status != 200 {
-					t.Errorf("got %d %s", r.status, r.body)
+	for name, tc := range map[string]struct{ hosts, workers, each, bursts int }{
+		"one destination":      {hosts: 1, workers: 16, each: 20, bursts: 1},
+		"several destinations": {hosts: 4, workers: 40, each: 3, bursts: 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var opened atomic.Int64
+			ts := newAPI(t)
+			toks := make([]string, tc.hosts)
+			for h := range toks {
+				up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					time.Sleep(2 * time.Millisecond)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{}`)
+				}))
+				up.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+					if st == http.StateNew {
+						opened.Add(1)
+					}
 				}
+				up.Start()
+				defer up.Close()
+				toks[h] = sideToken(mustCreate(t, ts, map[string]any{"id": fmt.Sprintf("x%d", h), "b": map[string]any{"target_url": up.URL}}), "a")
 			}
-		}()
-	}
-	wg.Wait()
-	if n := opened.Load(); n > 2*workers {
-		t.Errorf("%d requests from %d callers opened %d connections", workers*each, workers, n)
+
+			// One pooled client: the callers' own connections are not the subject.
+			callers := tc.hosts * tc.workers
+			hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: callers}}
+			defer hc.CloseIdleConnections()
+			send := func(h int) error {
+				r, err := http.NewRequest("POST", fmt.Sprintf("%s/t/x%d/a2b", ts.URL, h), strings.NewReader(`{"k":1}`))
+				if err != nil {
+					return err
+				}
+				r.Header.Set("Authorization", "Bearer "+toks[h])
+				resp, err := hc.Do(r)
+				if err != nil {
+					return err
+				}
+				defer resp.Body.Close()
+				if b, _ := io.ReadAll(resp.Body); resp.StatusCode != 200 {
+					return fmt.Errorf("got %d %s", resp.StatusCode, b)
+				}
+				return nil
+			}
+			for b := 0; b < tc.bursts; b++ {
+				var wg sync.WaitGroup
+				for i := 0; i < callers; i++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for j := 0; j < tc.each; j++ {
+							if err := send(i % tc.hosts); err != nil {
+								t.Error(err)
+							}
+						}
+					}()
+				}
+				wg.Wait()
+			}
+			if n := opened.Load(); n > int64(2*callers) {
+				t.Errorf("%d bursts of %d callers to %d destinations opened %d connections", tc.bursts, callers, tc.hosts, n)
+			}
+		})
 	}
 }

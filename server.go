@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Server struct {
@@ -43,6 +44,11 @@ type Server struct {
 	adminDeniedMu    sync.Mutex
 	adminDeniedUntil time.Time
 	adminDeniedHeld  int
+
+	// Accepted admin requests are coalesced too, per source address: the
+	// address, and until when it needs no further record.
+	adminSeenMu sync.Mutex
+	adminSeen   map[string]time.Time
 }
 
 func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, adminHTML []byte) *Server {
@@ -54,10 +60,12 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 0, // governed by per-request context
-		MaxIdleConns:          100,
 		// An account sends everything to one host, and net/http keeps only two
 		// idle connections per host unless told otherwise: past two requests in
-		// flight nearly every one would pay for a new connection.
+		// flight nearly every one would pay for a new connection. There is no
+		// cap across all hosts, because with several busy destinations that
+		// would be the lower one and bring the reconnecting back.
+		MaxIdleConns:        0,
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
 		ForceAttemptHTTP2:   true,
@@ -68,6 +76,7 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		limiter:    NewRateLimiter(),
 		schemas:    NewSchemaStore(),
 		stats:      NewStats(),
+		adminSeen:  map[string]time.Time{},
 		adminToken: adminToken,
 		maxBody:    maxBody,
 		startedAt:  time.Now(),
@@ -132,7 +141,60 @@ func (s *Server) routes() http.Handler {
 		jsonErrorCode(w, http.StatusNotFound, "not_found", "no such route")
 	})
 
-	return s.recovered(mux)
+	return s.recovered(timedWrites(mux))
+}
+
+const (
+	// writeTimeout is how long a write may wait on a client that is not
+	// reading.
+	writeTimeout = 60 * time.Second
+	// writePiece is how much of a body goes out under one deadline: a slow
+	// client gets a new one for every piece it takes.
+	writePiece = 64 << 10
+)
+
+// responseWriteTimeout is writeTimeout; a test shortens it.
+var responseWriteTimeout = writeTimeout
+
+// armWrite gives the next write its deadline. The error is dropped: a writer
+// without deadlines (a test recorder) needs none, and a dead connection shows
+// at the write itself.
+func armWrite(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(responseWriteTimeout))
+}
+
+// disarmWrite lifts it, for a handler about to wait on something else. Over
+// HTTP/2 a deadline that passes resets the stream even if nothing is being
+// written, and arming it again does not bring the stream back.
+func disarmWrite(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+}
+
+// timedWrites arms the deadline for every request, which covers the answers
+// that are not written through pacedWriter (the mux's redirects, a bare 204).
+func timedWrites(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		armWrite(w)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// pacedWriter writes a response body in pieces, each under a deadline of its
+// own. A client that stops reading is dropped; one that reads slowly gets the
+// whole body.
+type pacedWriter struct{ w http.ResponseWriter }
+
+func (p pacedWriter) Write(b []byte) (int, error) {
+	sent := 0
+	for {
+		piece := b[sent:min(len(b), sent+writePiece)]
+		armWrite(p.w)
+		n, err := p.w.Write(piece)
+		sent += n
+		if err != nil || sent >= len(b) {
+			return sent, err
+		}
+	}
 }
 
 // methodNotAllowed answers 405 with an Allow header and the standard
@@ -209,12 +271,24 @@ func (s *Server) auditRejected(w http.ResponseWriter, r *http.Request, account s
 // ---------------------------------------------------------------------------
 // Data plane
 
+// logSegment is a path segment as the activity log keeps it. The log holds it
+// before anything is checked, so it is bounded and cleaned, and one that was
+// changed ends in an ellipsis so it cannot pass for the account it resembles.
+// The result is a copy: a substring would keep the whole request line alive.
+func logSegment(seg string, max int) string {
+	c := safeLogValue(seg, max)
+	if c != seg {
+		c = strings.TrimSuffix(c, "…") + "…"
+	}
+	return c
+}
+
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	id := r.PathValue("id")
 	dirStr := r.PathValue("dir")
 
-	entry := LogEntry{Time: start.UTC(), Account: id, Direction: dirStr, Method: safeLogValue(r.Method, 16)}
+	entry := LogEntry{Time: start.UTC(), Account: logSegment(id, maxAccountIDLen), Direction: logSegment(dirStr, 16), Method: safeLogValue(r.Method, 16)}
 	defer func() {
 		entry.LatencyMs = time.Since(start).Milliseconds()
 		s.logs.Add(entry)
@@ -369,7 +443,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// vocabulary from the requests they send while the account is still
 	// half-wired. Paths and types only; never a value.
 	if acct.discovering() {
+		entry.shapeGen = s.logs.Gen()
 		entry.Fields = s.schemas.Observe(acct.ID, dir, payload)
+	} else if acct.DiscoverUntil != nil && s.schemas.Has(acct.ID) {
+		// The window ran out since the last request. Nobody may read the
+		// status for a long time, so this request does the forgetting.
+		s.forgetShapes(acct.ID)
 	}
 
 	// Checked after decoding so an unwired account still yields its
@@ -474,6 +553,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	disarmWrite(w) // the destination may take longer than writeTimeout
 	resp, err := s.client.Do(req)
 	if err != nil {
 		// Detail goes to activity/audit logs only; the caller is the
@@ -518,11 +598,20 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	entry.RespBytes = len(respBody)
 
 	// Reverse-map JSON object responses so the caller reads its own
-	// vocabulary on the return leg. Anything else passes through raw.
+	// vocabulary on the return leg. Anything else passes through raw. The body
+	// decides, not its label: frameworks send JSON as text/plain, as text/html
+	// or with no Content-Type at all, and going by that would hand the caller
+	// the destination's field names. The first byte keeps text and HTML away
+	// from the decoder.
 	ct := resp.Header.Get("Content-Type")
 	outResp := respBody
-	if strings.Contains(ct, "json") && len(respBody) > 0 {
-		if rm, err := decodeBody(respBody, addressesRoot(acct.Map, dir.Reverse())); err == nil {
+	rooted := addressesRoot(acct.Map, dir.Reverse())
+	// A byte order mark is not part of the document, and the decoder refuses
+	// it. Bytes that are not UTF-8 it would turn into U+FFFD, so a body with
+	// any is relayed as it came.
+	doc := bytes.TrimPrefix(respBody, utf8BOM)
+	if first := leadingByte(doc); (first == '{' || (rooted && first == '[')) && utf8.Valid(doc) {
+		if rm, err := decodeBody(doc, rooted); err == nil {
 			rr := Translate(rm, acct.Map, dir.Reverse(), TranslateOptions{Strict: acct.StrictTransforms})
 			if len(rr.Failed) > 0 || len(rr.Refused) > 0 {
 				// The destination has already acted on the request, so this
@@ -583,7 +672,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		"applied": entry.Applied, "warnings": entry.Warnings,
 	})
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(outResp)
+	_, _ = pacedWriter{w}.Write(outResp)
 }
 
 // onTrip runs the tripwire procedure: audit first (fsynced), then alert,
@@ -718,7 +807,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	s.trip.Reset(id)
 	s.limiter.Forget(id)
-	s.schemas.Forget(id)
+	s.forgetShapes(id)
 	s.stats.Forget(id)
 	s.auditEmit("admin", "account.delete", map[string]any{"account": id})
 	w.WriteHeader(http.StatusNoContent)
@@ -756,6 +845,24 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"token": tok, "side": in.Side, "kind": in.Kind})
 }
 
+// forgetShapes drops what discovery learned about an account: the observations
+// and the copies of them on its activity rows.
+func (s *Server) forgetShapes(id string) {
+	if s.schemas.Forget(id) {
+		s.logs.DropFields(id)
+	}
+}
+
+// forgetExpiredShapes does it for every account whose window has run out.
+// Nothing happens at that moment, so whatever next shows shapes checks first.
+func (s *Server) forgetExpiredShapes() {
+	for _, id := range s.schemas.Accounts() {
+		if acct, ok := s.store.Get(id); !ok || !acct.discovering() {
+			s.forgetShapes(id)
+		}
+	}
+}
+
 // handleDiscoverStatus returns what has been learned about a partner's
 // vocabulary, per direction, plus starter mapping rows.
 func (s *Server) handleDiscoverStatus(w http.ResponseWriter, r *http.Request) {
@@ -763,6 +870,11 @@ func (s *Server) handleDiscoverStatus(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		jsonError(w, http.StatusNotFound, "account not found")
 		return
+	}
+	// A window that ran out by itself takes its observations with it, as one
+	// that is closed does.
+	if !acct.discovering() {
+		s.forgetShapes(acct.ID)
 	}
 	a2b := s.schemas.Report(acct.ID, AtoB)
 	b2a := s.schemas.Report(acct.ID, BtoA)
@@ -805,6 +917,11 @@ func (s *Server) handleDiscoverSet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
+	// Extending an open window keeps what it learned. A new one starts empty,
+	// even if nobody has looked since the last one ran out.
+	if acct, ok := s.store.Get(id); ok && !acct.discovering() {
+		s.forgetShapes(id)
+	}
 	var until *time.Time
 	if *in.Minutes > 0 {
 		u := time.Now().UTC().Add(time.Duration(*in.Minutes) * time.Minute)
@@ -816,7 +933,7 @@ func (s *Server) handleDiscoverSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if *in.Minutes == 0 {
-		s.schemas.Forget(id)
+		s.forgetShapes(id)
 	}
 	// Discovery changes what the gateway retains about partner traffic,
 	// so opening and closing the window is itself an audited event.
@@ -833,7 +950,7 @@ func (s *Server) handleDiscoverReset(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "account not found")
 		return
 	}
-	s.schemas.Forget(id)
+	s.forgetShapes(id)
 	s.auditEmit("admin", "account.discover_reset", map[string]any{"account": id})
 	s.handleDiscoverStatus(w, r)
 }
@@ -913,6 +1030,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
+	s.forgetExpiredShapes()
 	entries := s.logs.List(r.URL.Query().Get("account"), limit)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
@@ -946,7 +1064,7 @@ func (s *Server) handleAdminUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-	_, _ = w.Write(s.adminHTML)
+	_, _ = pacedWriter{w}.Write(s.adminHTML)
 }
 
 // ---------------------------------------------------------------------------
@@ -954,14 +1072,47 @@ func (s *Server) handleAdminUI(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Account documents carry every credential; no cache may keep one.
+		w.Header().Set("Cache-Control", "no-store")
 		if !tokenEqual(bearerFrom(r), s.adminToken) {
 			s.noteAdminDenied(r)
 			w.Header().Set("WWW-Authenticate", `Bearer realm="xlate-admin"`)
 			jsonError(w, http.StatusUnauthorized, "admin token required")
 			return
 		}
+		s.noteAdminAccess(r)
 		h(w, r)
 	}
+}
+
+const (
+	adminAccessWindow = 10 * time.Minute
+	maxAdminSeen      = 1024
+)
+
+// noteAdminAccess records that the admin token was used from an address.
+// Reading the accounts returns every credential and changes nothing, so
+// without this a stolen token leaves no trace until it is used to edit. One
+// record per address and window: the console polls every few seconds.
+func (s *Server) noteAdminAccess(r *http.Request) {
+	ip := s.clientIP(r)
+	now := time.Now()
+	s.adminSeenMu.Lock()
+	if now.Before(s.adminSeen[ip]) {
+		s.adminSeenMu.Unlock()
+		return
+	}
+	for seen, until := range s.adminSeen {
+		if !now.Before(until) {
+			delete(s.adminSeen, seen)
+		}
+	}
+	if len(s.adminSeen) >= maxAdminSeen {
+		clear(s.adminSeen) // costs a repeated record, never a missing one
+	}
+	s.adminSeen[ip] = now.Add(adminAccessWindow)
+	s.adminSeenMu.Unlock()
+	s.auditEmit("admin", "admin.access", map[string]any{"ip": ip})
 }
 
 // noteAdminDenied records a failed admin authentication. The data plane
@@ -1057,7 +1208,7 @@ func writeStoreError(w http.ResponseWriter, err error) {
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(pacedWriter{w}).Encode(v)
 }
 
 // jsonErrorCode is the error envelope: a human message plus a stable

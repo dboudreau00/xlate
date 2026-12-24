@@ -10,6 +10,9 @@ import (
 // objects, so a bare array travels through it wrapped as {rootKey: [...]} and
 // is unwrapped again on the way out; see rootKey in translate.go.
 
+// utf8BOM is the byte order mark some servers put in front of a JSON answer.
+var utf8BOM = []byte("\xef\xbb\xbf")
+
 // leadingByte returns the first byte of b that is not JSON whitespace, or 0.
 func leadingByte(b []byte) byte {
 	for _, c := range b {

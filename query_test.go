@@ -82,6 +82,7 @@ func TestQueryPayloadRefusals(t *testing.T) {
 		"value and parent":  {"a=1&a.b=2", "query.a.b"},
 		"parent after leaf": {"a.b=2&a=1", "query.a.b"},
 		"deeper clash":      {"a.b=1&a.b.c=2", "query.a.b.c"},
+		"name not UTF-8":    {"plain=2&%FF=1", "query"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := queryPayload(tc.raw)

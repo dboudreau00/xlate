@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -136,6 +138,65 @@ func TestRejectionsKeepAuditChainValid(t *testing.T) {
 
 // Rejections are labelled so an operator can separate a typo'd setting
 // from a bad value without parsing prose.
+// Reading every credential changes nothing, so it left no record. The console
+// polls, so a record per request would bury the trail.
+func TestAdminAccessIsRecordedOncePerAddressAndWindow(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv, s.trustProxy = s, true })
+	from := func(token, ip string) {
+		t.Helper()
+		call(t, ts, "GET", "/api/admin/accounts", token, nil, map[string]string{"X-Forwarded-For": ip})
+	}
+	records := func() (ips []string) {
+		for _, d := range mtTrail(t, srv, "admin.access") {
+			ips = append(ips, fmt.Sprint(d["ip"]))
+		}
+		return ips
+	}
+	expect := func(want ...string) {
+		t.Helper()
+		if got := records(); !slices.Equal(got, want) {
+			t.Errorf("admin.access records from %v, want %v", got, want)
+		}
+	}
+
+	from("wrong-token", "198.51.100.1")
+	expect()
+	for i := 0; i < 4; i++ {
+		from(testAdminToken, "198.51.100.1")
+	}
+	expect("198.51.100.1")
+	from(testAdminToken, "198.51.100.2")
+	from(testAdminToken, "198.51.100.1")
+	expect("198.51.100.1", "198.51.100.2")
+
+	srv.adminSeenMu.Lock()
+	srv.adminSeen["198.51.100.1"] = time.Now() // its window has passed
+	srv.adminSeenMu.Unlock()
+	from(testAdminToken, "198.51.100.1")
+	from(testAdminToken, "198.51.100.2")
+	expect("198.51.100.1", "198.51.100.2", "198.51.100.1")
+
+	if trail := strictTrail(t, srv); strings.Contains(trail, testAdminToken) {
+		t.Error("the token is on the trail")
+	}
+}
+
+func TestAdminAccessTableIsBounded(t *testing.T) {
+	s := &Server{adminSeen: map[string]time.Time{"192.0.2.1": time.Now().Add(-time.Second)}}
+	r := httptest.NewRequest("GET", "/api/admin/accounts", nil)
+	for i := 0; i < 3*maxAdminSeen; i++ {
+		r.RemoteAddr = fmt.Sprintf("10.0.%d.%d:4242", i/256, i%256)
+		s.noteAdminAccess(r)
+		if i == 0 && len(s.adminSeen) != 1 {
+			t.Errorf("an expired entry was kept: %v", s.adminSeen)
+		}
+		if len(s.adminSeen) > maxAdminSeen {
+			t.Fatalf("%d addresses remembered, the cap is %d", len(s.adminSeen), maxAdminSeen)
+		}
+	}
+}
+
 func TestRejectionReasonClassification(t *testing.T) {
 	for _, tc := range []struct{ name, body, want string }{
 		{"unknown field", `{"id":"a","nope":1}`, "unknown_field"},

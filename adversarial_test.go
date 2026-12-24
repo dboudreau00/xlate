@@ -2,7 +2,10 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -217,8 +220,9 @@ func TestAdvDeleteDuringDiscovery(t *testing.T) {
 // The window is stored on the account, so it must survive the same
 // validation as any other field when written through the normal PUT.
 func TestAdvDiscoverUntilCannotBeSmuggledPastValidation(t *testing.T) {
-	ts := newAPI(t)
-	mustCreate(t, ts, map[string]any{"id": "smuggle"})
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	acct := mustCreate(t, ts, map[string]any{"id": "smuggle"})
 
 	for _, when := range []string{
 		time.Now().UTC().Add(365 * 24 * time.Hour).Format(time.RFC3339),
@@ -229,13 +233,133 @@ func TestAdvDiscoverUntilCannotBeSmuggledPastValidation(t *testing.T) {
 			t.Errorf("window %s: want 400, got %d: %s", when, r.status, r.body)
 		}
 	}
-	// A past timestamp is harmless: it simply reads as inactive.
-	past := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
-	if r := admin(t, ts, "PUT", "/api/admin/accounts/smuggle", map[string]any{"discover_until": past}); r.status != 200 {
+	// A past timestamp in a document is accepted and ignored.
+	past := time.Now().UTC().Add(-time.Second)
+	if r := admin(t, ts, "PUT", "/api/admin/accounts/smuggle", map[string]any{"discover_until": past.Format(time.RFC3339)}); r.status != 200 {
 		t.Errorf("a past window should be accepted, got %d: %s", r.status, r.body)
+	}
+	// Stored, which only the discovery route can do, it reads as inactive and
+	// records nothing.
+	if _, err := srv.store.SetDiscoverUntil("smuggle", &past); err != nil {
+		t.Fatal(err)
+	}
+	call(t, ts, "POST", "/t/smuggle/a2b", sideToken(acct, "a"), `{"too_late":"x"}`)
+	if n := srv.schemas.Report("smuggle", AtoB).Requests; n != 0 {
+		t.Errorf("a past window recorded %d requests", n)
 	}
 	if r := admin(t, ts, "GET", "/api/admin/accounts/smuggle/discover", nil); r.json(t)["active"] != false {
 		t.Error("a past window should not be active")
+	}
+}
+
+// The activity log keeps the account id and direction of requests that nobody
+// has authenticated, and serves them to the console. A request line can be
+// very long, so what it keeps has to be bounded, and it must not hold on to
+// the line behind a short id either.
+func TestAdvActivityLogKeepsNothingLarge(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	mustCreate(t, ts, map[string]any{"id": "acme"})
+	long := strings.Repeat("a", 900_000)
+	for _, path := range []string{
+		"/t/" + long + "/a2b", "/t/acme/" + long, "/t/nosuch/" + long, "/t/" + strings.Repeat("%01", 300_000) + "/a2b",
+	} {
+		if r := call(t, ts, "POST", path, "", `{}`); r.status != 404 {
+			t.Fatalf("%.20s: want 404, got %d", path, r.status)
+		}
+	}
+	entries := srv.logs.List("", 100)
+	if len(entries) != 4 {
+		t.Fatalf("want 4 entries, got %d", len(entries))
+	}
+	for _, e := range entries {
+		for name, v := range map[string]string{"account": e.Account, "direction": e.Direction, "method": e.Method, "err": e.Err} {
+			if len(v) > 80 {
+				t.Errorf("the entry keeps %d bytes of %s", len(v), name)
+			}
+		}
+	}
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 20; i++ {
+		call(t, ts, "POST", "/t/nosuch/a2b?pad="+long, "", `{}`)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if grown := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) >> 20; grown > 6 {
+		t.Errorf("20 requests to an unknown account pinned %d MB", grown)
+	}
+}
+
+// Control characters are dropped from what the log keeps, and what is left can
+// spell a real account. It must not be filed under that account.
+func TestAdvActivityLogEntriesCannotPoseAsAnAccount(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	mustCreate(t, ts, map[string]any{"id": "acme"})
+	total := srv.stats.Snapshot().Total
+	for _, path := range []string{"/t/ac%01me/a2b", "/t/acme%0A/a2b", "/t/acme/a2b%00"} {
+		if r := call(t, ts, "POST", path, "", `{}`); r.status != 404 {
+			t.Errorf("%s: want 404, got %d", path, r.status)
+		}
+	}
+	for _, e := range srv.logs.List("acme", 10) {
+		if e.Direction == "a2b" {
+			t.Errorf("an entry poses as acme a2b: %+v", e)
+		}
+	}
+	// The third is acme's id with a direction that is none, so it is no
+	// data-plane request; the first two are requests to unknown accounts.
+	if got := srv.stats.Snapshot().Total - total; got != 2 {
+		t.Errorf("want 2 requests counted, got %d", got)
+	}
+}
+
+// The request line and headers are read before anything else is known about a
+// caller, so their size is capped well under net/http's default of 1 MiB.
+func TestAdvOversizedHeadersAreRefused(t *testing.T) {
+	var srv *Server
+	newAPI(t, func(s *Server) { srv = s })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := newHTTPServer("", srv.routes())
+	go func() { _ = hs.Serve(ln) }()
+	defer hs.Close()
+	for size, want := range map[int]string{32 << 10: "HTTP/1.1 404", 80 << 10: "HTTP/1.1 431"} {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		fmt.Fprintf(c, "POST /t/%s/a2b HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n", strings.Repeat("a", size))
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(c, got); err != nil || string(got) != want {
+			t.Errorf("a %d byte id: want %s, got %q (%v)", size, want, got, err)
+		}
+		c.Close()
+	}
+}
+
+// A byte that is not UTF-8 is the engine's own name for a top-level array. A
+// parameter spelled that way was taken for one.
+func TestAdvQueryNameCannotSpellTheEnginesArray(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	mustCreate(t, ts, mtDoc("duo", a, b, mtAllMethods, mtAllMethods))
+	for _, q := range []string{"%FF=1", "%FF=1&plain=2", "%FF.x=1", "a%FFb=1"} {
+		for _, m := range []string{"GET", "DELETE"} {
+			r := call(t, ts, m, "/t/duo/a2b?"+q, mtAIn, nil)
+			if r.status != 400 || r.json(t)["code"] != "validation_failed" || r.fieldErrors(t)["query"] == "" {
+				t.Errorf("%s ?%s: want 400 on query, got %d %s", m, q, r.status, r.body)
+			}
+		}
+	}
+	if b.hits() != 0 {
+		t.Error("a refused query reached the destination")
 	}
 }
 

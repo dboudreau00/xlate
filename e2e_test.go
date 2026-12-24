@@ -732,6 +732,12 @@ func TestDataPlaneErrorEnvelope(t *testing.T) {
 			t.Errorf("missing WWW-Authenticate, got %q", hdr.Get("WWW-Authenticate"))
 		}
 	})
+	t.Run("401 auth_invalid with the other side's token", func(t *testing.T) {
+		st, _, body := do(t, "POST", in.base+"/t/errs/a2b", inboundToken(acct, "b"), map[string]any{"x": 1}, nil)
+		check(t, st, 401, body, "auth_invalid")
+		st, _, body = do(t, "POST", in.base+"/t/errs/b2a", tok, map[string]any{"y": 1}, nil)
+		check(t, st, 401, body, "auth_invalid")
+	})
 	t.Run("404 not_found", func(t *testing.T) {
 		st, _, body := do(t, "POST", in.base+"/t/nosuch/a2b", tok, map[string]any{"x": 1}, nil)
 		check(t, st, 404, body, "not_found")
@@ -1109,7 +1115,7 @@ func TestAuditTrailIntegrity(t *testing.T) {
 
 	t.Run("expected events present", func(t *testing.T) {
 		s := string(raw)
-		for _, ev := range []string{"server.start", "account.create", "ingest.ok", "ingest.denied", "account.rotate"} {
+		for _, ev := range []string{"server.start", "admin.access", "account.create", "ingest.ok", "ingest.denied", "account.rotate"} {
 			if !strings.Contains(s, `"event":"`+ev+`"`) {
 				t.Errorf("missing audit event %q", ev)
 			}
