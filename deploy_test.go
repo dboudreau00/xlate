@@ -1,6 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -129,5 +134,160 @@ func TestSavingAnAccountLeavesTheDiscoveryWindowAlone(t *testing.T) {
 	admin(t, ts, "PUT", "/api/admin/accounts/x", map[string]any{"name": "loaded before Stop", "discover_until": future})
 	if active() {
 		t.Error("saving opened the window again")
+	}
+}
+
+// A last line that is whole but lost its newline used to be joined by the next
+// record, and the chain never verified again.
+func TestAuditFinishesALineWithoutItsNewline(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "trail.jsonl")
+	write := func(events ...string) {
+		t.Helper()
+		a, err := OpenAudit(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range events {
+			if err := a.Emit("system", e, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = a.Close()
+	}
+	write("server.start", "ingest.ok")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, bytes.TrimRight(b, "\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	write("server.start", "server.stop")
+
+	var out strings.Builder
+	if err := VerifyAudit(p, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "4 records") {
+		t.Errorf("want 4 records, got %s", out.String())
+	}
+}
+
+func TestVerifyRefusesWhatTheHashDoesNotCover(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "trail.jsonl")
+	a, err := OpenAudit(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Emit("admin", "account.delete", map[string]any{"account": "x"})
+	_ = a.Emit("system", "server.stop", nil)
+	_ = a.Close()
+	b, _ := os.ReadFile(p)
+	if err := VerifyAudit(p, io.Discard); err != nil {
+		t.Fatalf("untouched trail: %v", err)
+	}
+	for name, edit := range map[string][2]string{
+		"text after a record":   {"\"}\n{\"seq\":2", "\"} approved\n{\"seq\":2"},
+		"a second value":        {"\"}\n{\"seq\":2", "\"}{}\n{\"seq\":2"},
+		"a field xlate has not": {`"actor":"admin"`, `"actor":"admin","note":"approved"`},
+	} {
+		e := strings.Replace(string(b), edit[0], edit[1], 1)
+		if e == string(b) {
+			t.Fatalf("%s: the edit did not apply", name)
+		}
+		if err := os.WriteFile(p, []byte(e), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyAudit(p, io.Discard); err == nil {
+			t.Errorf("%s: still verifies", name)
+		}
+	}
+}
+
+func TestForwardedForMustBeAnAddress(t *testing.T) {
+	s := &Server{trustProxy: true}
+	for xff, want := range map[string]string{
+		"198.51.100.7":             "198.51.100.7",
+		" 198.51.100.7 , 10.0.0.1": "198.51.100.7",
+		"198.51.100.7:51234":       "198.51.100.7",
+		"2001:DB8::1":              "2001:db8::1",
+		"[2001:db8::1]:443":        "2001:db8::1",
+		"fe80::1%free-text":        "fe80::1",
+		"unknown":                  "203.0.113.9",
+		", 10.0.0.1":               "203.0.113.9",
+		"<script>":                 "203.0.113.9",
+	} {
+		r := httptest.NewRequest("POST", "/t/x/a2b", nil)
+		r.RemoteAddr = "203.0.113.9:4242"
+		r.Header.Set("X-Forwarded-For", xff)
+		if got := s.clientIP(r); got != want {
+			t.Errorf("%q: want %s, got %q", xff, want, got)
+		}
+	}
+}
+
+// Hostile input: this runs before authentication, and a record too long to
+// read back kept xlate from ever starting again on that trail.
+func TestAdvHugeForwardedForCannotBrickTheTrail(t *testing.T) {
+	var trail string
+	ts := newAPI(t, func(s *Server) { s.trustProxy, trail = true, s.audit.f.Name() })
+	mustCreate(t, ts, map[string]any{"id": "x"})
+	r := call(t, ts, "POST", "/t/x/a2b", "wrong-token-entirely", `{}`,
+		map[string]string{"X-Forwarded-For": strings.Repeat("<", 400_000)})
+	if r.status != 401 {
+		t.Fatalf("want 401, got %d", r.status)
+	}
+	a, err := OpenAudit(trail)
+	if err != nil {
+		t.Fatalf("the trail can no longer be opened: %v", err)
+	}
+	_ = a.Close()
+}
+
+// Once the destination has the request, an answer that cannot be relayed must
+// still leave a record: the destination may well have acted on it.
+func TestUnusableAnswersAreOnTheTrail(t *testing.T) {
+	raw := func(answer string) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_, _ = c.Read(make([]byte, 4096))
+				_, _ = io.WriteString(c, answer)
+				time.Sleep(50 * time.Millisecond)
+				c.Close()
+			}
+		}()
+		return "http://" + ln.Addr().String()
+	}
+	const head = "Content-Type: application/json\r\nContent-Length: "
+	for name, c := range map[string]struct{ answer, code, kind string }{
+		"cut":        {"HTTP/1.1 200 OK\r\n" + head + "1000\r\n\r\n{\"partial\":", "upstream_read", "read"},
+		"oversize":   {"HTTP/1.1 200 OK\r\n" + head + "3000\r\n\r\n" + strings.Repeat("x", 3000), "upstream_oversize", "oversize"},
+		"odd-status": {"HTTP/1.1 042 Odd\r\n" + head + "2\r\n\r\n{}", "upstream_failed", "status"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var trail string
+			ts := newAPI(t, func(s *Server) { s.maxBody, trail = 2048, s.audit.f.Name() })
+			acct := mustCreate(t, ts, map[string]any{"id": "x", "b": map[string]any{"target_url": raw(c.answer)}})
+			r := call(t, ts, "POST", "/t/x/a2b", sideToken(acct, "a"), `{"k":1}`)
+			if r.status != 502 || r.json(t)["code"] != c.code {
+				t.Errorf("want 502 %s, got %d %s", c.code, r.status, r.body)
+			}
+			b, _ := os.ReadFile(trail)
+			if !strings.Contains(string(b), `"event":"ingest.error"`) || !strings.Contains(string(b), fmt.Sprintf("%q:%q", "kind", c.kind)) {
+				t.Errorf("no ingest.error with kind %s on the trail:\n%s", c.kind, b)
+			}
+			if strings.Contains(string(b), "server.panic") {
+				t.Error("the answer panicked the handler")
+			}
+		})
 	}
 }

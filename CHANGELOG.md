@@ -22,6 +22,10 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 - In the console, tabbing into an outbound token field and typing added to the old token instead of replacing it.
 - Saving an account could close a discovery window opened since the editor loaded, or reopen one that had been stopped, with nothing on the audit trail.
 - A second xlate started on the same port and files wrote into the running instance's audit trail before it failed, and the trail stopped verifying. It now stops before opening either file, and so does a start with a certificate that cannot be loaded.
+- With `-trust-proxy`, an oversized `X-Forwarded-For` could write an audit record too long to read back, and xlate would not start again. Only an IP address is accepted now.
+- An answer that was cut off, was over `-max-body` or had no final status left no audit record, though the destination had received the request. It is an `ingest.error` now. A status below 100 also panicked the handler.
+- A trail whose last record had lost its newline stopped verifying after the next start. The newline is put back.
+- `-verify-audit` accepted extra text or unknown fields on a record's line.
 
 ## [0.5.0] - 2026-11-02
 
