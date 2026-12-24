@@ -315,7 +315,7 @@ All under `Authorization: Bearer <admin token>`:
 | `GET/POST/DELETE /api/admin/accounts/{id}/discover` | read / open-close / clear field discovery |
 | `GET /healthz` | unauthenticated liveness |
 
-Blank token fields on `PUT` retain stored values. An omitted `enabled` retains the stored value too (and enables on create) — the same rule: omission must never silently flip a live account. To intentionally **clear** an outbound token (forward without `Authorization`), send the literal string `none` — unambiguous, since real tokens have a 16-character minimum; the console does this when you empty the field. `discover_until` in a document is ignored: the discovery window is opened and closed only by its own route, which audits it. Account IDs are immutable (`^[a-z0-9][a-z0-9_-]{0,62}$`); the path is authoritative. All mutations are audited, **including rejected ones**.
+Blank token fields on `PUT` retain stored values. An omitted `enabled`, `drop_unmapped`, `strict_transforms`, `rate_limit_per_min` or `inbound_methods` retains the stored value too (on create, an omitted `enabled` means enabled). The rule is the same for all of them: omission must never silently flip a live account. To intentionally **clear** an outbound token (forward without `Authorization`), send the literal string `none`. It is unambiguous, since real tokens have a 16-character minimum, and the console does this when you empty the field. `discover_until` in a document is ignored: the discovery window is opened and closed only by its own route, which audits it. Account IDs are immutable (`^[a-z0-9][a-z0-9_-]{0,62}$`); the path is authoritative. All mutations are audited, **including rejected ones**.
 
 Admin-plane statuses: `400 validation_failed`, `401 unauthorized`, `404 not_found`, `405 method_not_allowed`, `409 already_exists`, `500 internal` when the change could not be saved (it is rolled back, and the reason is in the server log after `STATE WRITE FAILED`).
 
@@ -351,6 +351,7 @@ $ curl -sX POST localhost:8080/api/admin/accounts -H "Authorization: Bearer $TOK
 | `*.inbound_token` / `*.outbound_token` | 16–512 chars, printable non-space ASCII (they are written into an `Authorization` header) |
 | `*.inbound_methods` | list of `GET`, `POST`, `PUT`, `PATCH`, `DELETE` (case-insensitive, no duplicates, at most 16 entries); omitted means POST only; omitted or empty on `PUT` keeps the stored list |
 | `timeout_sec` | 1–300; `0`/omitted takes the default of 15. Out of range is refused, not clamped |
+| `drop_unmapped` | boolean, off by default; omitted on `PUT` keeps the stored value |
 | `strict_transforms` | boolean, off by default; omitted on `PUT` keeps the stored value |
 | `rate_limit_per_min` | integer 0–1 000 000; `0`/omitted means no limit; omitted on `PUT` keeps the stored value |
 | `map` | ≤ 500 pairs; both sides required per row; no duplicate or parent/child paths per side; array rows pair one array with one array (see [Arrays](#arrays)) |

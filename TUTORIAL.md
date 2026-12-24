@@ -198,7 +198,7 @@ curl -s -X PUT $XL/api/admin/accounts/acme \
   }' > /dev/null
 ```
 
-> **`PUT` replaces the document.** Send the whole thing, not a patch. Two fields are forgiving: blank token fields keep their stored values (so you can't wipe credentials by omission), and an omitted `enabled` keeps its stored value. Everything else is replaced by what you send.
+> **`PUT` replaces the document.** Send the whole thing, not a patch. The settings that could hurt a live account are forgiving. A token that is blank or left out keeps its stored value, so you can't wipe a credential by omission. So do `enabled`, `drop_unmapped`, `strict_transforms`, `rate_limit_per_min` and a side's `inbound_methods` when you leave them out. Everything else, `target_url` and `map` included, is replaced by what you send.
 
 ## 5. Send a real request
 

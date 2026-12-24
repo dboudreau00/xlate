@@ -495,6 +495,30 @@ func TestAPIEnabledOmissionSemantics(t *testing.T) {
 	})
 }
 
+// drop_unmapped decides which fields reach the other party. A PUT that leaves
+// it out used to turn it off.
+func TestAPIDropUnmappedOmissionSemantics(t *testing.T) {
+	ts := newAPI(t)
+	if a := mustCreate(t, ts, map[string]any{"id": "open"}); a["drop_unmapped"] != false {
+		t.Errorf("omitted on create: want false, got %v", a["drop_unmapped"])
+	}
+	mustCreate(t, ts, map[string]any{"id": "d", "drop_unmapped": true})
+	for _, step := range []struct {
+		doc  map[string]any
+		want bool
+	}{
+		{map[string]any{"name": "renamed"}, true},
+		{map[string]any{"drop_unmapped": false}, false},
+		{map[string]any{"name": "again"}, false},
+		{map[string]any{"drop_unmapped": true}, true},
+	} {
+		r := admin(t, ts, "PUT", "/api/admin/accounts/d", step.doc)
+		if r.status != 200 || r.json(t)["drop_unmapped"] != step.want {
+			t.Errorf("PUT %v: want drop_unmapped %v, got %d %s", step.doc, step.want, r.status, r.body)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Data plane validation
 

@@ -105,6 +105,8 @@ type accountInput struct {
 	// fail-open one, or lift a rate limit.
 	StrictTransforms *bool `json:"strict_transforms"`
 	RateLimitPerMin  *int  `json:"rate_limit_per_min"`
+	// This one decides which fields reach the other party at all.
+	DropUnmapped *bool `json:"drop_unmapped"`
 }
 
 // resolve folds the input onto the stored document. On create an
@@ -132,6 +134,12 @@ func (in *accountInput) resolve(current *Account, creating bool) *Account {
 		a.RateLimitPerMin = *in.RateLimitPerMin
 	case current != nil:
 		a.RateLimitPerMin = current.RateLimitPerMin
+	}
+	switch {
+	case in.DropUnmapped != nil:
+		a.DropUnmapped = *in.DropUnmapped
+	case current != nil:
+		a.DropUnmapped = current.DropUnmapped
 	}
 	return &a
 }
