@@ -252,7 +252,7 @@ func displayAddr(listen string) string {
 // newHTTPServer is the listener configuration, separate from main so a
 // test can run the real timeouts against the real handler chain.
 func newHTTPServer(addr string, h http.Handler) *http.Server {
-	hs := &http.Server{
+	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -269,10 +269,13 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		// No WriteTimeout: it would run while the handler waits on the
 		// upstream call. Writes have a deadline of their own, see armWrite.
 		//
+		// The HTTP/2 half of armWrite. The deadline there resets one stream,
+		// and the reset has to be written as well: a client that has stopped
+		// reading the connection itself never lets it out, and the handler
+		// would wait for ever. This closes such a connection.
+		HTTP2: &http.HTTP2Config{WriteByteTimeout: responseWriteTimeout},
 		// Pinned rather than inherited: this carries bearer credentials,
 		// and a future change to Go's default must not quietly lower it.
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 	}
-	boundHTTP2Writes(hs)
-	return hs
 }

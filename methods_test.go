@@ -642,31 +642,6 @@ func TestQueryCannotOverrideWhatTheTargetFixes(t *testing.T) {
 	}
 }
 
-func TestDropUnmappedAppliesToQueriesToo(t *testing.T) {
-	ts := newAPI(t)
-	a, b := newMtPartner(t), newMtPartner(t)
-	open := mtDoc("open", a, b, mtAllMethods, nil)
-	closed := mtDoc("closed", a, b, mtAllMethods, nil)
-	closed["drop_unmapped"] = true
-	mustCreate(t, ts, open)
-	mustCreate(t, ts, closed)
-
-	const q = "?payment_id=p&utm_source=x&admin=true"
-	call(t, ts, "GET", "/t/open/a2b"+q, mtAIn, nil)
-	got, _ := url.ParseQuery(strings.TrimPrefix(b.take(t).uri, "/?"))
-	if !reflect.DeepEqual(got, url.Values{"payment_proof": {"p"}, "utm_source": {"x"}, "admin": {"true"}}) {
-		t.Errorf("unmapped parameters should pass through by default: %v", got)
-	}
-	call(t, ts, "DELETE", "/t/closed/a2b"+q, mtAIn, nil)
-	got, _ = url.ParseQuery(strings.TrimPrefix(b.take(t).uri, "/?"))
-	if !reflect.DeepEqual(got, url.Values{"payment_proof": {"p"}}) {
-		t.Errorf("drop_unmapped should leave only mapped parameters: %v", got)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Responses
-
 func TestResponsesOfTheNewMethodsArePassedThroughLikePost(t *testing.T) {
 	ts := newAPI(t)
 	a, b := newMtPartner(t), newMtPartner(t)
@@ -1182,3 +1157,28 @@ func TestMixedMethodsInBothDirectionsAreRaceFree(t *testing.T) {
 		t.Errorf("the partners saw %d requests, want %d", got, workers*each)
 	}
 }
+
+func TestDropUnmappedAppliesToQueriesToo(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	open := mtDoc("open", a, b, mtAllMethods, nil)
+	closed := mtDoc("closed", a, b, mtAllMethods, nil)
+	closed["drop_unmapped"] = true
+	mustCreate(t, ts, open)
+	mustCreate(t, ts, closed)
+
+	const q = "?payment_id=p&utm_source=x&admin=true"
+	call(t, ts, "GET", "/t/open/a2b"+q, mtAIn, nil)
+	got, _ := url.ParseQuery(strings.TrimPrefix(b.take(t).uri, "/?"))
+	if !reflect.DeepEqual(got, url.Values{"payment_proof": {"p"}, "utm_source": {"x"}, "admin": {"true"}}) {
+		t.Errorf("unmapped parameters should pass through by default: %v", got)
+	}
+	call(t, ts, "DELETE", "/t/closed/a2b"+q, mtAIn, nil)
+	got, _ = url.ParseQuery(strings.TrimPrefix(b.take(t).uri, "/?"))
+	if !reflect.DeepEqual(got, url.Values{"payment_proof": {"p"}}) {
+		t.Errorf("drop_unmapped should leave only mapped parameters: %v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Responses

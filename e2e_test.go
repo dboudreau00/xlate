@@ -82,7 +82,7 @@ type instance struct {
 	statePath string
 	auditPath string
 	cmd       *exec.Cmd
-	log       *bytes.Buffer
+	log       *logCapture // the process writes to it while tests read
 	stopped   bool
 }
 
@@ -90,7 +90,11 @@ type instance struct {
 // waits for /healthz to answer.
 func start(t *testing.T, extra ...string) *instance {
 	t.Helper()
-	bin := binary(t)
+	return startBinary(t, binary(t), extra...)
+}
+
+func startBinary(t *testing.T, bin string, extra ...string) *instance {
+	t.Helper()
 	dir := t.TempDir()
 	port := freePort(t)
 	in := &instance{
@@ -98,7 +102,7 @@ func start(t *testing.T, extra ...string) *instance {
 		dir:       dir,
 		statePath: filepath.Join(dir, "state.json"),
 		auditPath: filepath.Join(dir, "audit.jsonl"),
-		log:       &bytes.Buffer{},
+		log:       &logCapture{},
 	}
 	args := append([]string{
 		"-listen", fmt.Sprintf("127.0.0.1:%d", port),

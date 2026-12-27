@@ -1,9 +1,11 @@
 //go:build tutorial
 
-// Replays TUTORIAL.md against a real server and prints the actual
-// responses, so the documented output cannot drift from reality.
+// Replays TUTORIAL.md. The commands are read out of the document and sent to a
+// real server, and each answer is held against the one the document shows. So
+// this fails when a number is changed in the text, and also when the product
+// changes and the text does not.
 //
-//	go test -tags tutorial -run TestTutorial -v ./...
+//	go test -tags tutorial -run TestTutorial -v .
 package main
 
 import (

@@ -1,5 +1,5 @@
 module github.com/dboudreau00/xlate
 
-go 1.22
+go 1.27.0
 
-toolchain go1.26.12
+toolchain go1.27.5

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -115,37 +116,6 @@ func TestAdminDeniedLogCannotBeForged(t *testing.T) {
 	}
 	if !strings.Contains(denied[0], "fooFAKE EVENT: account.delete") {
 		t.Errorf("denial line lost the (neutralised) path: %q", denied[0])
-	}
-}
-
-func TestRedactTargetErr(t *testing.T) {
-	const secret = "sk_live_abc123"
-	target := "https://partner.example/v1/pay?api_key=" + secret
-
-	// The configured string and net/http's re-serialised form differ here:
-	// the raw target carries an unescaped space the client will encode.
-	rawTarget := "https://partner.example/v1/pay?api_key=" + secret + "&memo=a b"
-	serialised := "https://partner.example/v1/pay?api_key=" + secret + "&memo=a%20b"
-
-	for _, tc := range []struct {
-		name string
-		err  error
-		raw  string
-	}{
-		{"same form", &url.Error{Op: "Post", URL: target, Err: errors.New("dial tcp 10.0.0.1:443: connect: connection refused")}, target},
-		{"re-serialised form", &url.Error{Op: "Post", URL: serialised, Err: errors.New("context deadline exceeded")}, rawTarget},
-		{"wrapped", fmt.Errorf("forward: %w", &url.Error{Op: "Post", URL: target, Err: errors.New("EOF")}), "https://elsewhere.example/"},
-	} {
-		got := redactTargetErr(tc.err, tc.raw)
-		if strings.Contains(got, secret) {
-			t.Errorf("%s: credential survived redaction: %s", tc.name, got)
-		}
-		if !strings.Contains(got, "https://partner.example") {
-			t.Errorf("%s: host should stay for diagnosis: %s", tc.name, got)
-		}
-	}
-	if got := redactTargetErr(nil, target); got != "" {
-		t.Errorf("nil error should redact to empty, got %q", got)
 	}
 }
 
@@ -419,9 +389,6 @@ func TestStalledReaderIsDropped(t *testing.T) {
 		{name: "HTTP/2, stream not read", proto: "HTTP/2.0", h2: true, reads: true, send: string(h2Get(false))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.h2 && !tc.reads && !http2WritesBounded {
-				t.Skip("needs net/http from Go 1.24, see http2_old.go")
-			}
 			t.Parallel()
 			var srv *Server
 			ts := newAPI(t, func(s *Server) { srv, s.adminHTML, s.maxBody = s, big, 32<<20 })
@@ -455,7 +422,10 @@ func TestStalledReaderIsDropped(t *testing.T) {
 			select {
 			case <-rs.closed:
 			case <-time.After(20 * time.Second):
-				t.Error("the connection is still open")
+				// Seen three times on Windows and never explained. The handler is
+				// done here, so what the server is waiting for is in the stacks.
+				stacks := make([]byte, 1<<20)
+				t.Errorf("the connection is still open\n%s", stacks[:runtime.Stack(stacks, true)])
 			}
 		})
 	}
@@ -675,5 +645,36 @@ func TestSetEnabled(t *testing.T) {
 	}
 	if back, _ := reopened.Get("acc"); back.Enabled {
 		t.Error("disabled flag was not persisted")
+	}
+}
+
+func TestRedactTargetErr(t *testing.T) {
+	const secret = "sk_live_abc123"
+	target := "https://partner.example/v1/pay?api_key=" + secret
+
+	// The configured string and net/http's re-serialised form differ here:
+	// the raw target carries an unescaped space the client will encode.
+	rawTarget := "https://partner.example/v1/pay?api_key=" + secret + "&memo=a b"
+	serialised := "https://partner.example/v1/pay?api_key=" + secret + "&memo=a%20b"
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		raw  string
+	}{
+		{"same form", &url.Error{Op: "Post", URL: target, Err: errors.New("dial tcp 10.0.0.1:443: connect: connection refused")}, target},
+		{"re-serialised form", &url.Error{Op: "Post", URL: serialised, Err: errors.New("context deadline exceeded")}, rawTarget},
+		{"wrapped", fmt.Errorf("forward: %w", &url.Error{Op: "Post", URL: target, Err: errors.New("EOF")}), "https://elsewhere.example/"},
+	} {
+		got := redactTargetErr(tc.err, tc.raw)
+		if strings.Contains(got, secret) {
+			t.Errorf("%s: credential survived redaction: %s", tc.name, got)
+		}
+		if !strings.Contains(got, "https://partner.example") {
+			t.Errorf("%s: host should stay for diagnosis: %s", tc.name, got)
+		}
+	}
+	if got := redactTargetErr(nil, target); got != "" {
+		t.Errorf("nil error should redact to empty, got %q", got)
 	}
 }
