@@ -332,6 +332,107 @@ func TestExpiredWindowIsForgottenWithoutAStatusRead(t *testing.T) {
 	}
 }
 
+// slowly sends a message to account x and runs meanwhile when the server has
+// begun with it, which is after it has loaded the account.
+func slowly(t *testing.T, ts *httptest.Server, token, msg string, meanwhile func()) {
+	t.Helper()
+	body, writer := io.Pipe()
+	req, err := http.NewRequest("POST", ts.URL+"/t/x/a2b", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	// The handler has loaded the account once it reads the body: a chunk goes
+	// through only when somebody takes it.
+	for range 200 {
+		_, _ = writer.Write([]byte(strings.Repeat(" ", 8<<10)))
+	}
+	meanwhile()
+	_, _ = writer.Write([]byte(msg))
+	writer.Close()
+	<-done
+}
+
+// A request that was sent slowly holds a copy of the account from before the
+// window was extended. It used to forget what the longer window had learned.
+func TestASlowRequestDoesNotEndALongerWindow(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	acct := mustCreate(t, ts, map[string]any{"id": "x"})
+	setWindow(t, srv, "x", 0) // runs out while the request below is on its way
+	slowly(t, ts, sideToken(acct, "a"), `{}`, func() {
+		discoverOn(t, ts, "x", 60)
+		call(t, ts, "POST", "/t/x/a2b", sideToken(acct, "a"), `{"learned":1}`)
+	})
+	if n := srv.schemas.Report("x", AtoB).Requests; n != 1 {
+		t.Errorf("the open window holds %d requests, want the one it learned from", n)
+	}
+}
+
+// The other way round: the copy says that the window is open, and an admin has
+// closed it since. What the request writes down then must not stay.
+func TestASlowRequestLeavesNoShapeAfterTheWindowWasClosed(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	acct := mustCreate(t, ts, map[string]any{"id": "x"})
+	discoverOn(t, ts, "x", 60)
+	slowly(t, ts, sideToken(acct, "a"), `{"too_late":1}`, func() { discoverOn(t, ts, "x", 0) })
+	if srv.schemas.Has("x") {
+		t.Error("the shape is still held after the window was closed")
+	}
+	if e := srv.logs.List("x", 1)[0]; len(e.Fields) != 0 {
+		t.Errorf("the activity row has it: %v", e.Fields)
+	}
+}
+
+// The report shared a list with the store, which sorts it when the next type
+// turns up: what an admin was being sent changed while it was written.
+func TestAReportIsNotChangedByLaterRequests(t *testing.T) {
+	s := NewSchemaStore()
+	for _, v := range []string{`{"f":1}`, `{"f":"x"}`, `{"f":null}`} {
+		s.Observe("x", AtoB, mustObj(t, v))
+	}
+	rep := s.Report("x", AtoB)
+	before := strings.Join(rep.Fields[0].Types, " ")
+	s.Observe("x", AtoB, mustObj(t, `{"f":[]}`))
+	if after := strings.Join(rep.Fields[0].Types, " "); after != before {
+		t.Errorf("a report taken before the last request changed from %q to %q", before, after)
+	}
+}
+
+// {"customer.id":1} and {"customer":{"id":1}} are listed under one name. Only
+// the second can be mapped, and it can whichever came first.
+func TestAPathIsMappableOnceItWasSeenInAUsableForm(t *testing.T) {
+	flat, nested := `{"customer.id":1}`, `{"customer":{"id":1}}`
+	for _, tc := range []struct {
+		seen []string
+		want bool
+	}{
+		{[]string{flat}, false}, {[]string{flat, nested}, true}, {[]string{nested, flat}, true},
+		{[]string{`{"customer.id":1,"customer":{"id":1}}`}, true}, {[]string{`{"a.b":1,"a":{"b.c":2}}`}, false},
+		{[]string{`{"a\u0001b":1,"ab":2}`}, true}, // both read "ab", the one no row can name first
+	} {
+		s := NewSchemaStore()
+		for _, p := range tc.seen {
+			s.Observe("x", AtoB, mustObj(t, p))
+		}
+		got := false
+		for _, f := range s.Report("x", AtoB).Fields {
+			got = got || f.Mappable
+		}
+		if got != tc.want {
+			t.Errorf("%v: mappable %v, want %v", tc.seen, got, tc.want)
+		}
+	}
+}
+
 func TestDiscoveryForgetsWhenTheWindowRunsOut(t *testing.T) {
 	var srv *Server
 	ts := newAPI(t, func(s *Server) { srv = s })

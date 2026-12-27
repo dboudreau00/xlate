@@ -504,10 +504,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if acct.discovering() {
 		entry.shapeGen = s.logs.Gen()
 		entry.Fields = s.schemas.Observe(acct.ID, dir, payload)
-	} else if acct.DiscoverUntil != nil && s.schemas.Has(acct.ID) {
-		// The window ran out since the last request. Nobody may read the
-		// status for a long time, so this request does the forgetting.
-		s.forgetShapes(acct.ID)
+	}
+	if acct.DiscoverUntil != nil && s.schemas.Has(acct.ID) {
+		// The window may have run out since the last request, and nobody may read
+		// the status for a long time. Or it was closed since this request began,
+		// and then what was just written down came too late. Asked in this order,
+		// whoever is later, this or the one who closes it, does the forgetting.
+		s.forgetIfClosed(acct.ID)
 	}
 
 	// Checked after decoding so an unwired account still yields its
@@ -1032,13 +1035,19 @@ func (s *Server) forgetShapes(id string) {
 	}
 }
 
+// forgetIfClosed drops them unless the window is open now. It asks the store:
+// a request's own copy of the account can be older than the window.
+func (s *Server) forgetIfClosed(id string) {
+	if acct, ok := s.store.Get(id); !ok || !acct.discovering() {
+		s.forgetShapes(id)
+	}
+}
+
 // forgetExpiredShapes does it for every account whose window has run out.
 // Nothing happens at that moment, so whatever next shows shapes checks first.
 func (s *Server) forgetExpiredShapes() {
 	for _, id := range s.schemas.Accounts() {
-		if acct, ok := s.store.Get(id); !ok || !acct.discovering() {
-			s.forgetShapes(id)
-		}
+		s.forgetIfClosed(id)
 	}
 }
 

@@ -426,6 +426,7 @@ func (s *Store) Create(input *accountInput) (*Account, error) {
 	if err := validateAccount(in); err != nil {
 		return nil, err
 	}
+	in.Map = withoutBlankRows(in.Map)
 	if _, existing := s.findLocked(in.ID); existing != nil {
 		return nil, fmt.Errorf("%w: %q", errAccountExists, in.ID)
 	}
@@ -465,6 +466,7 @@ func (s *Store) Update(input *accountInput) (*Account, []string, error) {
 	if err := validateAccount(in); err != nil {
 		return nil, nil, err
 	}
+	in.Map = withoutBlankRows(in.Map)
 	in.CreatedAt = cur.CreatedAt
 	in.UpdatedAt = time.Now().UTC()
 	// The discovery window belongs to its own route, which audits it. A client
@@ -690,13 +692,9 @@ func applyDefaults(a *Account) {
 	if a.TimeoutSec == 0 {
 		a.TimeoutSec = defaultTimeoutSec
 	}
-	// Drop rows that are blank on both sides (empty grid rows in the UI).
-	kept := a.Map[:0]
+	rows := make([]FieldPair, 0, len(a.Map))
 	for _, p := range a.Map {
 		p.A, p.B = strings.TrimSpace(p.A), strings.TrimSpace(p.B)
-		if p.A == "" && p.B == "" {
-			continue
-		}
 		// Transform formats are matched by exact string at runtime (named
 		// layouts, epoch keywords) while validation checks the trimmed
 		// value — so the stored value must BE the trimmed value, or
@@ -709,16 +707,23 @@ func applyDefaults(a *Account) {
 			t.BFormat = strings.TrimSpace(t.BFormat)
 			p.Transform = &t
 		}
-		kept = append(kept, p)
+		rows = append(rows, p)
 	}
-	a.Map = kept
-	if a.Map == nil {
-		// A list field must serialise as [], never null: an account with
-		// no pairs is a normal state (you create one before you know the
-		// partner's vocabulary) and every client would have to special-case
-		// it otherwise.
-		a.Map = []FieldPair{}
-	}
+	// Never nil, because a list field must serialise as [], not null: an account
+	// with no pairs is a normal state (you create one before you know the
+	// partner's vocabulary) and every client would have to special-case it
+	// otherwise.
+	a.Map = rows
+}
+
+// blank reports a row with nothing on either side, as the console's grid sends
+// for a pair that was added and not filled in.
+func (p FieldPair) blank() bool { return p.A == "" && p.B == "" }
+
+// withoutBlankRows is what is kept of a map. It comes after validation, which
+// names a bad row by its place in the document the caller sent.
+func withoutBlankRows(rows []FieldPair) []FieldPair {
+	return slices.DeleteFunc(slices.Clone(rows), FieldPair.blank)
 }
 
 // validateAccount reports every structural problem with a normalised

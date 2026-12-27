@@ -105,7 +105,7 @@ func queryPayload(raw string) (map[string]any, error) {
 // borrowed from the map validator, so a change to what a map may contain does
 // not silently change which query names expand.
 func queryPath(k string) bool {
-	if k == "" || len(k) > maxPathLen || !utf8.ValidString(k) {
+	if k == "" || utf8.RuneCountInString(k) > maxPathLen || !utf8.ValidString(k) {
 		return false
 	}
 	segments := strings.Split(k, ".")

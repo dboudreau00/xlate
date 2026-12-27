@@ -384,6 +384,27 @@ func TestAPIValidationIsExhaustive(t *testing.T) {
 	}
 }
 
+// A client puts the message at the row the user sees. Blank rows are dropped
+// from what is stored, but they still count as rows of what was sent.
+func TestAPIErrorsNameTheRowThatWasSent(t *testing.T) {
+	ts := newAPI(t)
+	blank := map[string]any{"a": " ", "b": ""}
+	r := admin(t, ts, "POST", "/api/admin/accounts", map[string]any{"id": "x", "map": []any{
+		blank, map[string]any{"a": "ok", "b": "fine"}, blank, map[string]any{"a": "alone", "b": ""}, map[string]any{"a": "ok", "b": "twice"}}})
+	errs := r.fieldErrors(t)
+	if r.status != 400 || len(errs) != 2 || errs["map[3].b"] == "" || !strings.Contains(errs["map[4].a"], "already used by map[1]") {
+		t.Errorf("got %d %v", r.status, errs)
+	}
+	many := make([]any, 0, 2*maxMapPairs)
+	for i := range maxMapPairs {
+		many = append(many, blank, map[string]any{"a": "a" + itoa(i), "b": "b" + itoa(i)})
+	}
+	doc := admin(t, ts, "POST", "/api/admin/accounts", map[string]any{"id": "x", "map": many})
+	if doc.status != 201 || len(doc.json(t)["map"].([]any)) != maxMapPairs {
+		t.Errorf("%d rows and as many blank ones: %d %.200s", maxMapPairs, doc.status, doc.body)
+	}
+}
+
 func TestAPIAcceptsValidDocuments(t *testing.T) {
 	ts := newAPI(t)
 	acct := mustCreate(t, ts, map[string]any{

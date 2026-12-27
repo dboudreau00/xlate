@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -126,6 +127,7 @@ func (s *SchemaStore) Observe(account string, dir Direction, payload map[string]
 	}
 	walkShape("", root, 0, false, func(path, typ string, mappable bool) {
 		if i, dup := at[path]; dup {
+			found[i].mappable = found[i].mappable || mappable
 			if !containsString(found[i].types, typ) {
 				found[i].types = append(found[i].types, typ)
 				seen = append(seen, path+":"+typ)
@@ -152,9 +154,12 @@ func (s *SchemaStore) Observe(account string, dir Direction, payload map[string]
 				ds.truncated = true
 				continue
 			}
-			obs = &FieldObservation{Path: o.path, Mappable: o.mappable}
+			obs = &FieldObservation{Path: o.path}
 			ds.paths[o.path] = obs
 		}
+		// {"a.b":1} and {"a":{"b":1}} show as one path, and a row can reach the
+		// second. Seen once in that form is enough, whichever came first.
+		obs.Mappable = obs.Mappable || o.mappable
 		obs.Count++
 		obs.LastSeen = now
 		for _, typ := range o.types {
@@ -200,7 +205,9 @@ func (s *SchemaStore) Report(account string, dir Direction) DiscoveryReport {
 	}
 	out.Requests, out.FirstSeen, out.LastSeen, out.Truncated = ds.requests, ds.firstSeen, ds.lastSeen, ds.truncated
 	for _, obs := range ds.paths {
-		out.Fields = append(out.Fields, *obs)
+		o := *obs
+		o.Types = slices.Clone(obs.Types) // Observe goes on sorting its own
+		out.Fields = append(out.Fields, o)
 	}
 	sort.Slice(out.Fields, func(i, j int) bool { return out.Fields[i].Path < out.Fields[j].Path })
 	return out

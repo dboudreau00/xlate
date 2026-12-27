@@ -213,7 +213,7 @@ func validateDotPath(p string) error {
 	switch {
 	case p == "":
 		return errors.New("must not be empty")
-	case len(p) > maxPathLen:
+	case utf8.RuneCountInString(p) > maxPathLen:
 		return fmt.Errorf("must be at most %d characters", maxPathLen)
 	case !printableText(p):
 		return errors.New("must not contain control characters")
@@ -396,7 +396,7 @@ func validateDateFormat(f string) error {
 	switch {
 	case f == "":
 		return errors.New("must not be empty")
-	case len(f) > maxFormatLen:
+	case utf8.RuneCountInString(f) > maxFormatLen:
 		return fmt.Errorf("must be at most %d characters", maxFormatLen)
 	case !printableText(f):
 		return errors.New("must not contain control characters")
@@ -478,7 +478,7 @@ func validateTransform(t *Transform, field string, ve *ValidationErrors) {
 // Endpoint + account validation
 
 func validateEndpoint(side string, ep Endpoint, ve *ValidationErrors) {
-	if len(ep.Label) > maxLabelLen {
+	if utf8.RuneCountInString(ep.Label) > maxLabelLen {
 		ve.add(side+".label", "must be at most %d characters", maxLabelLen)
 	}
 	if !printableText(ep.Label) {
@@ -552,7 +552,7 @@ func validateAccountDoc(a *Account) ValidationErrors {
 	if !accountIDRe.MatchString(a.ID) {
 		ve.add("id", "must match ^[a-z0-9][a-z0-9_-]{0,62}$")
 	}
-	if len(a.Name) > maxNameLen {
+	if utf8.RuneCountInString(a.Name) > maxNameLen {
 		ve.add("name", "must be at most %d characters", maxNameLen)
 	}
 	if !printableText(a.Name) {
@@ -576,7 +576,7 @@ func validateAccountDoc(a *Account) ValidationErrors {
 	validateEndpoint("a", a.A, &ve)
 	validateEndpoint("b", a.B, &ve)
 
-	if len(a.Map) > maxMapPairs {
+	if len(withoutBlankRows(a.Map)) > maxMapPairs {
 		ve.add("map", "must contain at most %d pairs", maxMapPairs)
 		return ve
 	}
@@ -584,6 +584,9 @@ func validateAccountDoc(a *Account) ValidationErrors {
 	seen := map[string]map[string]int{"a": {}, "b": {}}
 	arrays := newArrayPairing()
 	for i, p := range a.Map {
+		if p.blank() {
+			continue
+		}
 		row := fmt.Sprintf("map[%d]", i)
 		before := len(ve)
 		for _, s := range []struct {

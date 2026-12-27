@@ -111,6 +111,25 @@ func TestHeaderSafeRejectsInjection(t *testing.T) {
 	}
 }
 
+// The limits are stated in characters, so a name that is not in English gets as
+// many as one that is.
+func TestLimitsCountCharacters(t *testing.T) {
+	a := &Account{ID: "x", Name: strings.Repeat("支", maxNameLen), A: Endpoint{Label: strings.Repeat("払", maxLabelLen)},
+		Map: []FieldPair{{A: strings.Repeat("い", maxPathLen), B: "b"}}}
+	applyDefaults(a)
+	if ve := validateAccountDoc(a); len(ve) > 0 {
+		t.Errorf("at the limits: %v", ve)
+	}
+	a.Name, a.A.Label, a.Map[0].A = a.Name+"x", a.A.Label+"x", a.Map[0].A+"x"
+	if ve := validateAccountDoc(a); len(ve) != 3 {
+		t.Errorf("one over each limit: want three refusals, got %v", ve)
+	}
+	// A path a map may contain is a name a query can address.
+	if !queryPath(strings.Repeat("い", maxPathLen)) || queryPath(strings.Repeat("い", maxPathLen+1)) {
+		t.Error("the query names that are looked up are not those a map may contain")
+	}
+}
+
 func TestValidateDotPath(t *testing.T) {
 	for _, p := range []string{"x", "customer.id", "a.b.c.d", "with_underscore", "dash-ok"} {
 		if err := validateDotPath(p); err != nil {
