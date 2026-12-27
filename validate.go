@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -128,11 +129,13 @@ func (v ValidationErrors) FieldNames() []string {
 // safeLogValue makes a client-supplied string safe to place in a log
 // line or an audit record. Control characters are dropped — a raw
 // newline in a field name or a URL path (%0A survives decoding) would
-// otherwise forge a second log line — and the result is length-bounded.
+// otherwise forge a second log line, and U+009B starts an escape sequence in
+// some terminals — and so are the marks that reverse the order text is shown
+// in. The result is length-bounded.
 func safeLogValue(s string, max int) string {
 	var b strings.Builder
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.In(r, unicode.Cc, unicode.Bidi_Control) {
 			continue
 		}
 		if b.Len() >= max {

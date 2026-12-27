@@ -277,7 +277,7 @@ func TestStoreRoundTrip(t *testing.T) {
 	upd := created.clone()
 	upd.A.InboundToken = ""
 	upd.Name = "renamed"
-	after, err := s.Update(asInput(*upd))
+	after, _, err := s.Update(asInput(*upd))
 	if err != nil {
 		t.Fatal(err)
 	}

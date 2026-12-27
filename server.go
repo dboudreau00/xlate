@@ -869,11 +869,20 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	s.auditEmit("admin", "account.create", map[string]any{
-		"account": out.ID, "name": out.Name, "enabled": out.Enabled, "map_size": len(out.Map),
-		"a_methods": out.A.methodList(), "b_methods": out.B.methodList(),
-	})
+	s.auditEmit("admin", "account.create", accountDetail(out))
 	writeJSON(w, http.StatusCreated, out)
+}
+
+// accountDetail is what the trail says about an account that was made or
+// changed. Where the traffic goes is part of it, but only as far as the host:
+// the rest of a target URL can hold a credential. A name can hold characters
+// that change how a terminal shows the line.
+func accountDetail(a *Account) map[string]any {
+	return map[string]any{
+		"account": a.ID, "name": safeLogValue(a.Name, 4*maxNameLen), "enabled": a.Enabled, "map_size": len(a.Map),
+		"a_methods": a.A.methodList(), "b_methods": a.B.methodList(),
+		"a_target": redactURL(a.A.TargetURL), "b_target": redactURL(a.B.TargetURL),
+	}
 }
 
 func (s *Server) handleTripwireReset(w http.ResponseWriter, r *http.Request) {
@@ -913,7 +922,7 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.ID = r.PathValue("id") // path is authoritative; IDs are immutable
-	out, err := s.store.Update(&in)
+	out, changed, err := s.store.Update(&in)
 	if err != nil {
 		if isRejection(err) {
 			s.auditRejected(w, r, in.ID, err)
@@ -922,10 +931,9 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	s.auditEmit("admin", "account.update", map[string]any{
-		"account": out.ID, "name": out.Name, "enabled": out.Enabled, "map_size": len(out.Map),
-		"a_methods": out.A.methodList(), "b_methods": out.B.methodList(),
-	})
+	detail := accountDetail(out)
+	detail["changed"] = changed
+	s.auditEmit("admin", "account.update", detail)
 	writeJSON(w, http.StatusOK, out)
 }
 

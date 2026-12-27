@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -423,13 +424,17 @@ func (s *Store) Create(input *accountInput) (*Account, error) {
 // Update replaces an existing account. Blank token fields in the
 // incoming document retain the stored value, so a client can never
 // wipe credentials by omission.
-func (s *Store) Update(input *accountInput) (*Account, error) {
+//
+// It also returns the names of the settings that are different now. That is
+// found out here, under the lock, because a copy read before or after may
+// already hold somebody else's change.
+func (s *Store) Update(input *accountInput) (*Account, []string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	i, cur := s.findLocked(input.ID)
 	if cur == nil {
-		return nil, fmt.Errorf("%w: %q", errAccountNotFound, input.ID)
+		return nil, nil, fmt.Errorf("%w: %q", errAccountNotFound, input.ID)
 	}
 	in := input.resolve(cur, false)
 	mergeTokens(&in.A, cur.A)
@@ -438,7 +443,7 @@ func (s *Store) Update(input *accountInput) (*Account, error) {
 	keepMethods(&in.B, cur.B)
 	applyDefaults(in)
 	if err := validateAccount(in); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	in.CreatedAt = cur.CreatedAt
 	in.UpdatedAt = time.Now().UTC()
@@ -449,9 +454,38 @@ func (s *Store) Update(input *accountInput) (*Account, error) {
 	prev := s.snapshotLocked()
 	s.state.Accounts[i] = in.clone()
 	if err := s.persistOrRollbackLocked(prev); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return in.clone(), nil
+	return in.clone(), changedSettings(cur, in), nil
+}
+
+// changedSettings names what differs between two versions of an account, for the
+// audit trail. Names only: some of the values are credentials.
+func changedSettings(was, now *Account) []string {
+	out := []string{}
+	note := func(name string, same bool) {
+		if !same {
+			out = append(out, name)
+		}
+	}
+	note("name", was.Name == now.Name)
+	note("enabled", was.Enabled == now.Enabled)
+	for _, side := range []struct {
+		name     string
+		was, now Endpoint
+	}{{"a", was.A, now.A}, {"b", was.B, now.B}} {
+		note(side.name+".label", side.was.Label == side.now.Label)
+		note(side.name+".target_url", side.was.TargetURL == side.now.TargetURL)
+		note(side.name+".inbound_token", side.was.InboundToken == side.now.InboundToken)
+		note(side.name+".outbound_token", side.was.OutboundToken == side.now.OutboundToken)
+		note(side.name+".inbound_methods", slices.Equal(side.was.methodList(), side.now.methodList()))
+	}
+	note("map", slices.EqualFunc(was.Map, now.Map, func(x, y FieldPair) bool { return reflect.DeepEqual(x, y) }))
+	note("drop_unmapped", was.DropUnmapped == now.DropUnmapped)
+	note("strict_transforms", was.StrictTransforms == now.StrictTransforms)
+	note("rate_limit_per_min", was.RateLimitPerMin == now.RateLimitPerMin)
+	note("timeout_sec", was.timeout() == now.timeout())
+	return out
 }
 
 func (s *Store) Delete(id string) error {

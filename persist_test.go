@@ -64,7 +64,7 @@ func TestPersistFailureRollsBackUpdate(t *testing.T) {
 	upd := created.clone()
 	upd.Name = "rewritten"
 	upd.Enabled = false
-	if _, err := s.Update(asInput(*upd)); err == nil {
+	if _, _, err := s.Update(asInput(*upd)); err == nil {
 		t.Fatal("update should have failed")
 	}
 	got, ok := s.Get("acct")
@@ -389,6 +389,35 @@ func TestFilesOfEarlierVersionsLoad(t *testing.T) {
 	}
 }
 
+// A rule that is younger than an account is no reason to stop serving it.
+func TestAnAccountThatBreaksARuleIsServedWithAWarning(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	const doc = `{"version":1,"accounts":[{"id":"old","enabled":true,"a":{"inbound_token":"review-inbound-a-0001"},"b":{"inbound_token":"short-secret"},` +
+		`"map":[{"a":"at","b":"when","transform":{"kind":"date","a_format":"rfc3339","b_format":"2006-01-02 03:04"}}]}]}`
+	if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := captureLog(t)
+	s, err := OpenStore(p)
+	if err != nil {
+		t.Fatalf("an account that has been working stops the start: %v", err)
+	}
+	a, ok := s.Get("old")
+	if !ok || !a.Enabled || a.A.InboundToken != "review-inbound-a-0001" || len(a.Map) != 1 {
+		t.Errorf("the account changed on the way in: %+v", a)
+	}
+	out := logs.String()
+	if strings.Count(out, "WARNING") != 1 || !strings.Contains(out, `"old"`) || !strings.Contains(out, "map[0].transform.b_format") || !strings.Contains(out, "b.inbound_token") {
+		t.Errorf("want one warning that names the account and what is wrong:\n%s", out)
+	}
+	if strings.Contains(out, "short-secret") {
+		t.Errorf("a token is in the log:\n%s", out)
+	}
+	if _, _, err := s.Update(asInput(*a)); err == nil {
+		t.Error("saving it again was accepted")
+	}
+}
+
 // A corrupt state file must stop the process rather than silently start
 // with no accounts and begin refusing live traffic.
 func TestOpenStoreRejectsCorruptState(t *testing.T) {
@@ -446,11 +475,11 @@ func TestOutboundTokenNoneSentinelClears(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	// Blank on update keeps the stored token.
-	if acct, err := st.Update(mk("")); err != nil || acct.A.OutboundToken != "xk_partner_issued_aaaa" {
+	if acct, _, err := st.Update(mk("")); err != nil || acct.A.OutboundToken != "xk_partner_issued_aaaa" {
 		t.Fatalf("blank should keep stored token: %v / %q", err, acct.A.OutboundToken)
 	}
 	// "none" clears it.
-	acct, err := st.Update(mk("none"))
+	acct, _, err := st.Update(mk("none"))
 	if err != nil {
 		t.Fatalf("update with none: %v", err)
 	}

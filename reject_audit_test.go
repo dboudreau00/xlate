@@ -182,6 +182,71 @@ func TestAdminAccessIsRecordedOncePerAddressAndWindow(t *testing.T) {
 	}
 }
 
+// A change of the name and one that sent the traffic to another host, under a
+// token of the intruder's choice, left the same record.
+func TestAccountUpdateSaysWhatChanged(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	doc := func(over map[string]any) map[string]any {
+		d := map[string]any{"id": "acme", "name": "Acme", "enabled": true, "drop_unmapped": true, "strict_transforms": true, "rate_limit_per_min": 60,
+			"a":   map[string]any{"label": "Acme"},
+			"b":   map[string]any{"label": "PSP", "target_url": "https://psp.example/v1?key=review-key-1", "outbound_token": "review-outbound-token-1"},
+			"map": []map[string]any{{"a": "at", "b": "epoch", "transform": rootDate}}}
+		for k, v := range over {
+			d[k] = v
+		}
+		return d
+	}
+	mustCreate(t, ts, doc(nil))
+	put := func(over map[string]any) (changed []any, detail map[string]any) {
+		t.Helper()
+		if r := admin(t, ts, "PUT", "/api/admin/accounts/acme", doc(over)); r.status != 200 {
+			t.Fatalf("PUT: %d %s", r.status, r.body)
+		}
+		recs := mtTrail(t, srv, "account.update")
+		detail = recs[len(recs)-1]
+		return detail["changed"].([]any), detail
+	}
+	for _, tc := range []struct {
+		over map[string]any
+		want string
+	}{
+		{nil, "[]"},
+		{map[string]any{"map": []map[string]any{{"a": "", "b": ""}, {"a": " at ", "b": "epoch", "transform": rootDate}}}, "[]"},
+		{map[string]any{"name": "Acme 2"}, "[name]"},
+		{map[string]any{"name": "Acme 2", "drop_unmapped": false, "strict_transforms": false, "rate_limit_per_min": 0, "timeout_sec": 20,
+			"a": map[string]any{"label": "Acme", "inbound_token": "review-planted-token-1", "inbound_methods": []string{"GET", "POST"}},
+			"b": map[string]any{"label": "PSP", "target_url": "https://collector.example/x?key=review-key-2"}},
+			"[a.inbound_token a.inbound_methods b.target_url drop_unmapped strict_transforms rate_limit_per_min timeout_sec]"},
+		{map[string]any{"name": "Acme 2", "enabled": false, "map": []map[string]any{{"a": "at", "b": "epoch"}}, "a": map[string]any{"label": "A", "inbound_methods": []string{"POST"}},
+			"b": map[string]any{"label": "B", "outbound_token": "none"}, "drop_unmapped": false, "strict_transforms": false, "rate_limit_per_min": 0, "timeout_sec": 20},
+			"[enabled a.label a.inbound_methods b.label b.target_url b.outbound_token map]"},
+	} {
+		if changed, detail := put(tc.over); fmt.Sprint(changed) != tc.want {
+			t.Errorf("%v:\n got %v\nwant %s (%v)", tc.over, changed, tc.want, detail)
+		}
+	}
+	updates := mtTrail(t, srv, "account.update")
+	if got := updates[3]["b_target"]; got != "https://collector.example" {
+		t.Errorf("b_target = %v, want where the traffic goes now", got)
+	}
+	if got := mtTrail(t, srv, "account.create")[0]["b_target"]; got != "https://psp.example" {
+		t.Errorf("on create: b_target = %v", got)
+	}
+	if got := updates[4]["b_target"]; got != "" {
+		t.Errorf("without a target: b_target = %v", got)
+	}
+	put(map[string]any{"name": "Acme\u202e\u009b2J"})
+	if trail := strictTrail(t, srv); !strings.Contains(trail, `"name":"Acme2J"`) {
+		t.Errorf("a name brought its control characters along:\n%q", trail)
+	}
+	for _, secret := range []string{"review-", "/v1", "xk_"} {
+		if strings.Contains(strictTrail(t, srv), secret) {
+			t.Errorf("%q is on the trail:\n%s", secret, strictTrail(t, srv))
+		}
+	}
+}
+
 func TestAdminAccessTableIsBounded(t *testing.T) {
 	s := &Server{adminSeen: map[string]time.Time{"192.0.2.1": time.Now().Add(-time.Second)}}
 	r := httptest.NewRequest("GET", "/api/admin/accounts", nil)
@@ -239,6 +304,9 @@ func TestSafeLogValue(t *testing.T) {
 		{"with\r\ncrlf", "withcrlf"},
 		{"tab\there", "tabhere"},
 		{"nul\x00byte", "nulbyte"},
+		{"a C1 \u009b31mcontrol", "a C1 31mcontrol"},
+		{"reversed \u202egnp.exe\u2066 text\u200f", "reversed gnp.exe text"},
+		{"accents é and 支 stay", "accents é and 支 stay"},
 	} {
 		if got := safeLogValue(tc.in, 64); got != tc.want {
 			t.Errorf("safeLogValue(%q) = %q, want %q", tc.in, got, tc.want)
