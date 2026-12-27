@@ -4,6 +4,8 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-27
+
 ### Added
 
 - xlate holds a lock on its state file and its audit trail. A second copy on the same files refuses to start, on whatever port. Before, it started and the two overwrote each other's accounts and records. The lock is an empty `.lock` file beside each. Leave it there.
