@@ -377,7 +377,9 @@ func (ap *arrayPairing) add(i int, p FieldPair, ve *ValidationErrors) {
 // It must NOT be the reference time itself: formatting the reference
 // time with a reference layout returns the layout unchanged, so that
 // comparison would reject every valid layout.
-var probeMoment = time.Date(2021, 3, 14, 9, 26, 53, 589000000, time.UTC)
+//
+// It is in the evening, so that a 12-hour clock without AM or PM shows.
+var probeMoment = time.Date(2021, 3, 14, 21, 26, 53, 589000000, time.UTC)
 
 // validateDateFormat accepts a named format, an epoch keyword, or a Go
 // reference layout that genuinely round-trips.
@@ -427,6 +429,10 @@ func validateDateFormat(f string) error {
 		return fmt.Errorf("layout %q does not carry a full calendar date: %q reads back as %s, "+
 			"so converting through it would lose or invent date information",
 			f, rendered, parsed.Format("2006-01-02"))
+	}
+	if parsed.Hour() == probeMoment.Hour()-12 {
+		return fmt.Errorf("layout %q has a 12-hour clock and no AM or PM, so an evening reads back as a morning; "+
+			"write the hour as 15, or add PM", f)
 	}
 	return nil
 }

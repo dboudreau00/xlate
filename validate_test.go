@@ -66,6 +66,20 @@ func TestValidateDateFormatRejectsPartialDates(t *testing.T) {
 	}
 }
 
+// Without AM or PM half of every day reads back as the other half.
+func TestValidateDateFormatNeedsAMOrPM(t *testing.T) {
+	for _, f := range []string{"2006-01-02 03:04:05", "02/01/2006 3:04", "Jan 2 2006 3h -0700"} {
+		if err := validateDateFormat(f); err == nil || !strings.Contains(err.Error(), "AM or PM") {
+			t.Errorf("%q: want it refused for its clock, got %v", f, err)
+		}
+	}
+	for _, f := range []string{"2006-01-02 03:04:05 PM", "02/01/2006 3:04pm", "2006-01-02 15:04:05"} {
+		if err := validateDateFormat(f); err != nil {
+			t.Errorf("%q: %v", f, err)
+		}
+	}
+}
+
 // A layout must survive a format/parse round trip, or the reverse leg
 // silently fails open for every response.
 func TestValidateDateFormatRequiresRoundTrip(t *testing.T) {

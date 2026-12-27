@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -205,6 +206,25 @@ func TestStrictRefusesUnconvertibleResponse(t *testing.T) {
 	r = call(t, ts, "POST", "/t/lax/a2b", sideToken(lax, "a"), strictGoodBody)
 	if r.status != 200 || r.hdr.Get("X-Xlate-Warnings") != "1" || !strings.Contains(string(r.body), "garbage") {
 		t.Errorf("fail-open response leg changed: %d warnings=%q %s", r.status, r.hdr.Get("X-Xlate-Warnings"), r.body)
+	}
+}
+
+// A date that is not there is not a date in the wrong format. Under strict a
+// null refused the message, on the way back even after the destination had
+// acted; without strict each one counted as a warning.
+func TestANullDateIsNoDate(t *testing.T) {
+	ts := newAPI(t)
+	up := newArrUp(t)
+	up.answer(`{"created_epoch":null,"reference":"r1"}`)
+	for _, strict := range []bool{true, false} {
+		acct := mustCreate(t, ts, strictAccountDoc(fmt.Sprintf("strict-%v", strict), up.URL, strict))
+		r := call(t, ts, "POST", "/t/"+acct["id"].(string)+"/a2b", sideToken(acct, "a"), `{"created_at":null,"ref":"r1"}`)
+		if r.status != 200 || r.hdr.Get("X-Xlate-Warnings") != "" || !sameJSON(t, string(r.body), `{"created_at":null,"ref":"r1"}`) {
+			t.Errorf("strict %v: got %d, warnings %q, %s", strict, r.status, r.hdr.Get("X-Xlate-Warnings"), r.body)
+		}
+		if _, body := up.got(); !sameJSON(t, body, `{"created_epoch":null,"reference":"r1"}`) {
+			t.Errorf("strict %v: the destination got %s", strict, body)
+		}
 	}
 }
 
