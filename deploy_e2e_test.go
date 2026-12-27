@@ -4,10 +4,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -53,6 +58,11 @@ func TestMisconfiguredFirstStartIsRefused(t *testing.T) {
 			t.Errorf("-max-body %s: %s", size, out)
 		}
 	}
+	for _, notAFile := range []string{dir, os.DevNull} {
+		if out = runOnce(t, nil, append(own, "-audit", notAFile)...); !strings.Contains(out, "is not a regular file") {
+			t.Errorf("-audit %s: %s", notAFile, out)
+		}
+	}
 	missing := filepath.Join(dir, "missing.pem")
 	out = runOnce(t, nil, append(own, "-tls-cert", missing, "-tls-key", missing)...)
 	if !strings.Contains(out, "tls:") {
@@ -84,4 +94,137 @@ func TestSecondInstanceLeavesTheTrailAlone(t *testing.T) {
 	if err != nil {
 		t.Errorf("the trail no longer verifies: %s", b)
 	}
+}
+
+// The same mistake on another port. The second copy used to start, save its own
+// idea of the accounts over the first one's and write into its trail.
+func TestSecondInstanceOnAnotherPortIsRefused(t *testing.T) {
+	in := start(t)
+	mkAccount(t, in, map[string]any{"id": "x"})
+	other := func(name string) string { return filepath.Join(in.dir, name) }
+	for name, files := range map[string][2]string{
+		"both files":     {in.statePath, in.auditPath},
+		"only the state": {in.statePath, other("other.jsonl")},
+		"only the trail": {other("other.json"), in.auditPath},
+	} {
+		out := runOnce(t, nil, "-listen", "127.0.0.1:0", "-state", files[0], "-audit", files[1], "-admin-token", adminTok)
+		if !strings.Contains(out, "is in use by another xlate") {
+			t.Errorf("%s in common: %s", name, out)
+		}
+	}
+	mkAccount(t, in, map[string]any{"id": "y"})
+	if b, err := exec.Command(binary(t), "-verify-audit", in.auditPath).CombinedOutput(); err != nil {
+		t.Errorf("the trail no longer verifies: %s", b)
+	}
+
+	// Killed, not stopped: the next start needs no cleaning up first.
+	in.stop()
+	again := start(t, "-state", in.statePath, "-audit", in.auditPath)
+	if st, _, b := do(t, "GET", again.base+"/healthz", "", nil, nil); st != 200 || decode(t, b)["accounts"].(json.Number).String() != "2" {
+		t.Errorf("after a kill and a start: %d %s", st, b)
+	}
+}
+
+// net/http writes what a destination sent out of turn to the process log, which
+// is the journal or docker logs. Whether that is stopped can only be seen on the
+// binary, because main is where it is done.
+func TestNoPayloadInTheRealProcessLog(t *testing.T) {
+	in := start(t)
+	for id, answer := range map[string]string{
+		"empty": brokenAnswers["a 204 with a body"],
+		"short": brokenAnswers["a length that is short"],
+	} {
+		acct := mkAccount(t, in, map[string]any{"id": id, "b": map[string]any{"target_url": rawDest(t, answer)}})
+		do(t, "POST", in.base+"/t/"+id+"/a2b", inboundToken(acct, "a"), `{"x":1}`, nil)
+	}
+	waitFor(t, "net/http to report the bytes that were left over", func() bool {
+		return strings.Count(in.log.String(), "idle HTTP channel") == 2
+	})
+	if out := in.log.String(); strings.Contains(out, "REVIEW") {
+		t.Errorf("payload in the process log:\n%s", out)
+	}
+}
+
+func TestTrustProxyReachesTheServer(t *testing.T) {
+	for _, flag := range []bool{true, false} {
+		var extra []string
+		want := "127.0.0.1"
+		if flag {
+			extra, want = []string{"-trust-proxy"}, "198.51.100.7"
+		}
+		in := start(t, extra...)
+		mkAccount(t, in, map[string]any{"id": "x"})
+		do(t, "POST", in.base+"/t/x/a2b", "wrong", `{}`, map[string]string{"X-Forwarded-For": "198.51.100.7"})
+		b, _ := os.ReadFile(in.auditPath)
+		_, denied, _ := strings.Cut(string(b), `"event":"ingest.denied"`)
+		if !strings.Contains(denied, `"ip":"`+want+`"`) {
+			t.Errorf("-trust-proxy %v: want %s on the trail:\n%s", flag, want, denied)
+		}
+	}
+}
+
+// A stop lets requests finish, then alerts, then writes down what was held back.
+// Its own record is the last one. Each is tried with nothing else to wait for,
+// or the wait for one would hide that nobody waits for the other.
+func TestAStopFinishesWhatIsUnderWay(t *testing.T) {
+	if isWindows() {
+		t.Skip("there is no SIGTERM to send")
+	}
+	stopped := func(t *testing.T, in *instance, want ...string) {
+		t.Helper()
+		if err := in.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		in.stopped = true
+		if err := in.cmd.Wait(); err != nil {
+			t.Errorf("exit: %v\n%s", err, in.log.String())
+		}
+		b, err := os.ReadFile(in.auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := strings.Index(string(b), `"event":"server.stop"`)
+		for _, what := range want {
+			if i := strings.Index(string(b), what); i < 0 || i > stop {
+				t.Errorf("%s is not on the trail before server.stop:\n%s", what, b)
+			}
+		}
+		if out, err := exec.Command(binary(t), "-verify-audit", in.auditPath).CombinedOutput(); err != nil {
+			t.Errorf("verify: %s", out)
+		}
+	}
+	arrived := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		arrived <- struct{}{}
+		time.Sleep(2 * time.Second)
+		answerJSON(w, `{"late":true}`)
+	}))
+	defer slow.Close()
+
+	t.Run("a request", func(t *testing.T) {
+		in := start(t)
+		acct := mkAccount(t, in, map[string]any{"id": "slow", "b": map[string]any{"target_url": slow.URL}})
+		answer := make(chan string, 1)
+		go func() {
+			defer close(answer) // do gives up when the connection breaks
+			st, _, b := do(t, "POST", in.base+"/t/slow/a2b", inboundToken(acct, "a"), `{}`, nil)
+			answer <- itoa(st) + " " + string(b)
+		}()
+		<-arrived
+		stopped(t, in, `"event":"ingest.ok"`)
+		if got := <-answer; got != `200 {"late":true}` {
+			t.Errorf("the request under way got %s", got)
+		}
+	})
+	t.Run("an alert, and denials that were held back", func(t *testing.T) {
+		in := start(t, "-trip-threshold", "0", "-alert-webhook", slow.URL)
+		mkAccount(t, in, map[string]any{"id": "attacked"})
+		for range 3 {
+			do(t, "GET", in.base+"/api/admin/accounts", "wrong", nil, nil)
+		}
+		do(t, "POST", in.base+"/t/attacked/a2b", "wrong", `{}`, nil)
+		<-arrived
+		stopped(t, in, `"event":"alert.sent"`, `"suppressed":2`)
+	})
 }

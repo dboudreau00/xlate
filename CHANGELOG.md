@@ -4,6 +4,68 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-27
+
+### Added
+
+- xlate holds a lock on its state file and its audit trail. A second copy on the same files refuses to start, on whatever port. Before, it started and the two overwrote each other's accounts and records. The lock is an empty `.lock` file beside each. Leave it there.
+- `account.update` on the trail lists the settings that `changed`, by name, and `account.create` and `account.update` say which host each side's traffic goes to. An update that sent the traffic somewhere else looked like one that changed the name.
+- An account that the tripwire disabled has `frozen` in its document, so the console and the API still say so after a restart.
+- `GET /api/admin/logs` returns `size`, the number of requests the log holds.
+
+### Changed
+
+**Before you upgrade.** These five can change what your partners see, or need something from you:
+
+- **A time without an offset is now written in UTC**, as it has always been read. `2026-08-06T23:30:00-05:00` in the format `datetime` went out as `2026-08-06 23:30:00` and came back five hours off. It goes out as `2026-08-07 04:30:00` now. This concerns the formats `datetime` and `rfc1123` and your own layouts with a time and no offset, when the sender's times are not in UTC. A date alone stays the sender's day. If a destination expects local times, agree on a format with an offset. And a time that a sender marks with the name of a zone, such as `EST`, is no longer read as UTC. It fails, which is a warning or, under strict transforms, a refusal, because the name does not say its offset. `UTC` and `GMT` are read.
+- **With drop unmapped on, a GET or DELETE with a parameter that no row maps is refused** with `400 validation_failed`, and the answer names it. The parameter used to be dropped, so `DELETE ?paymentId=1`, one letter off, went out as a DELETE of everything. Look through the activity log for GET and DELETE callers of such accounts, and map what they send.
+- **Give a stop 330 seconds**: `TimeoutStopSec` in the unit, `--stop-timeout` with Docker. It was 310. A stop now waits up to 15 seconds for an alert that is on its way. Install the new `deploy/xlate.service`, or change the number in yours.
+- **TLS follows the defaults of Go 1.27.** They were those of Go 1.22, whatever built the binary. A destination that offers only 3DES, SHA-1 signatures or an RSA key under 1024 bits can no longer be reached, and xlate's own HTTPS no longer accepts 3DES.
+- **xlate refuses to start on a state file it cannot have written**: without a list of accounts, with a `null` entry, with one account id twice, or from a newer version. It used to come up without accounts, or with one of the two. An `-audit` path that is there and is not a regular file is refused as well. To run without a trail, give `-audit ""`.
+
+Also changed:
+
+- A request body that is not UTF-8 is refused with `400 bad_json`. It was forwarded with the bytes in question replaced.
+- An answer that looks like JSON and cannot be read, or that is compressed in a way xlate did not ask for, counts as a warning, and under strict transforms it is refused with `502 upstream_invalid`. It used to cross in the destination's field names without a word. `Content-Encoding` is relayed with it.
+- When a destination refuses a request and its answer does not fit the map, the caller gets the destination's status and `Retry-After`, with code `upstream_invalid`. It was a `502`, which reads like a reason to try again.
+- A redirect from a target that has a query of its own is returned without its body and without the query in its `Location`.
+- A query parameter is refused if the destination could take it for one that the target URL fixes, however it is spelled: `tenant.id`, `tenant id` and `tenant_id[]` for `tenant_id`, or `scope` for `scope[tenant]`. PHP replaces the fixed one with any of these.
+- Dates: `null` crosses as `null`, without a warning and under strict transforms too. A year outside 1 to 9999 fails. A 12-hour format without AM or PM is refused when an account is saved. One that is already stored keeps working, with a warning at the start, but the account cannot be edited until the format is corrected.
+- A value that cannot be put where the map wants it goes back unconverted. If another row has delivered a value to the same place, that one stays. Which of the two won used to depend on the order of the rows. A GET or DELETE is refused with `422 transform_failed` instead.
+- At most four messages of 64 KiB or more are translated at a time, and 32 smaller ones. Others wait. A hundred 2 MiB messages at once took 3.7 to 7.5 GB, and now take up to 1.9 GB, or 1.1 GB with `GOMEMLIMIT=1GiB` in the environment.
+- Enabling a frozen account arms its tripwire again. It took a reset as well, and without one the account was not watched any more.
+- A request with the token from before the last rotation is refused and recorded, but does not count for the tripwire. Rotating a token in use locked the account, for the other side too.
+- `admin.denied` is recorded per address, at most once every 10 seconds each, and `suppressed` counts what was held back for it. Counts of addresses that have gone quiet are written together, in one record with their `top_ips`. One window for everybody let one address guess behind another's back.
+- A caller that hangs up while its request is with the destination shows as `499` in the activity log and as `ingest.error` with `caller_gone` on the trail. It was counted as a failure of the destination.
+- The console asks for the server's state every 10 seconds, and says so when the server has gone or runs another version.
+- `Content-Security-Policy` for the console allows its one script by hash. It allowed any inline script.
+- A request with more than 500 header values is refused with `431`, which is the default of Go 1.27.
+- Limits on names and paths count characters. They counted bytes, so a name in Chinese got a third of the length.
+- Go 1.27.5 is pinned, in `go.mod` and in the Dockerfile's build image. With `GOTOOLCHAIN=local`, building needs Go 1.27. Everywhere else an older Go still fetches the pinned one.
+
+### Fixed
+
+- One write could reach the destination many times. With an `Idempotency-Key`, Go's HTTP client repeated a request by itself whenever a reused connection broke, once for each idle connection, and there was one record of it. A destination that reset an HTTP/2 stream with `PROTOCOL_ERROR` got the same request again without a pause until the account's timeout, 2,000 times in three seconds, with or without a key. Go 1.27 does not do that any more. A POST, PUT, PATCH or DELETE goes out once now, unless the destination says that it did not process it.
+- When the other end of an HTTP/2 connection vanished without a word, every request to that destination failed for about 15 minutes. The connection is given up after 30 seconds without a sign of life.
+- Opening a damaged audit trail could erase evidence. A damaged line over 4 KB behind the last good record was taken for one that a crash had cut short. The next start removed it, and what was left verified as OK. One over 1 MiB, which is what a truncation leaves behind, kept xlate from starting at all. Every complete line is kept now, and the log says which one is damaged.
+- What a destination sends out of turn, such as a body after a `204`, was written to the process log with its first bytes. Broken status lines and `Location` headers were quoted in the activity log and on the trail. Neither happens any more. The path or query of a webhook URL could get into the log too, if it was written in a way Go changes.
+- Under `freeze`, an account that could not be saved as disabled stayed open while the alert said that it was closed. It is locked in memory, and the alert says what was done.
+- With many connections at once, more bad tokens were answered than the tripwire allows, because each was counted only after its record was on disk.
+- An alert that was on its way when xlate stopped was lost without a record.
+- `422 array_invalid` could name the other side's fields when a list was unwrapped. It names the sender's.
+- No warning any more for "overwriting" the empty object that the map itself left behind.
+- An account deleted while a request to it was under way came back in the dashboard's counters, and the next account of that name began with its refusals.
+- A request that began before a discovery window was extended ended it when it finished. One that began before the window was closed left the partner's field names behind.
+- In field discovery, a path that was first seen in a form no map can reach stayed "not mappable" after it had come in one that can.
+- If `-state` is a symbolic link, a save replaced the link and left the file behind it as it was. A temporary file left by a crash passed its mode on to the state file.
+- An address whose `admin.access` record could not be written left none for ten minutes.
+- Validation errors count rows as the client sent them, blank ones included. The control characters beyond ASCII, and marks that reverse the order of text, are kept out of the log and the trail.
+- Console: **Sign out** left every credential that had been loaded in the page, in reach of the keyboard. The page is loaded anew.
+- Console: a late answer could show one account's token, dry run or discovered fields in another, and what was typed while a save was under way was lost. The dry run started with the payload of the last account.
+- Console: `1e3` in a number field was saved as 1, and `60-0` took the rate limit away. The dry run rounded numbers beyond 2^53. **Hide** stayed on a token that was masked. The number of requests in the log was always given as 500. Signing in while the server was away, and opening an account that was gone, said nothing. The rows of the Integrations list could not be opened from the keyboard.
+- DEPLOYMENT.md, replayed as a year of operation: running the upgrade block twice destroyed the way back, a second rotation on one day replaced the first archive, and the restore pointed at today's backup. With Docker, the monitoring command always said `clean`, alerts were not signed, and rotation, rollback and upgrade had no commands.
+- The tutorial test compared the server with copies in the test, never with the tutorial. It reads the commands and the answers from `TUTORIAL.md` now. One answer there was wrong.
+
 ## [0.5.2] - 2026-12-24
 
 ### Added

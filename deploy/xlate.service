@@ -38,9 +38,10 @@ ExecStart=/usr/local/bin/xlate \
 # SIGTERM drains in-flight requests, writes server.stop, and closes the
 # audit trail cleanly. Give it room to finish rather than being killed
 # mid-write: the server drains for up to the largest configured account
-# timeout plus 5s, and the per-account maximum is 300s.
+# timeout plus 5s, and the per-account maximum is 300s. Then it waits up to
+# 15s for an alert that is being delivered.
 KillSignal=SIGTERM
-TimeoutStopSec=310
+TimeoutStopSec=330
 Restart=on-failure
 RestartSec=5s
 

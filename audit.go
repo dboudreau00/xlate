@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -84,6 +85,29 @@ type AuditLog struct {
 	syncFn  func() error // syncF.Sync; a test swaps it
 }
 
+// maxAuditLine is far more than a record takes: everything a request can put
+// into one is bounded before it gets here.
+const maxAuditLine = 1 << 20
+
+// readAuditLine returns the next line, newline included, and its length. For a
+// line longer than any record it returns nil and the real length, without
+// holding the line in memory: a trail that was truncated under a running xlate
+// has a gap of zero bytes in one line, as long as the file once was. The error
+// is io.EOF for the last piece, which has no newline and is usually empty.
+func readAuditLine(rd *bufio.Reader) (line []byte, size int64, err error) {
+	for {
+		piece, err := rd.ReadSlice('\n')
+		size += int64(len(piece))
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if size > int64(len(piece)) {
+			piece = nil
+		}
+		return piece, size, err
+	}
+}
+
 // OpenAudit opens (or creates, 0600) the trail and resumes the chain from
 // the last valid record so restarts extend rather than restart the chain.
 //
@@ -91,10 +115,13 @@ type AuditLog struct {
 // power loss legitimately leaves a partial record at the tail. That torn
 // line was never durably part of the chain, and left in place it would
 // merge with the next appended record and poison verification forever.
-// Standard WAL recovery applies: truncate an unterminated tail back to
-// the last complete record. Only a newline-less final fragment is
-// removed — complete lines that fail to parse are left for -verify-audit
-// to flag, because those are evidence of tampering, not of a crash.
+// Standard WAL recovery applies: a last piece without a newline is removed,
+// unless it is a whole record that lost only that.
+//
+// Every complete line stays, whatever it holds and however long it is. One that
+// is not a record is evidence of tampering, or of a file truncated under a
+// running xlate, and -verify-audit points at it. It is no reason not to start:
+// a gateway that is down helps nobody read it.
 func OpenAudit(path string) (*AuditLog, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -102,56 +129,7 @@ func OpenAudit(path string) (*AuditLog, error) {
 	}
 	ownerOnly(path)
 	a := &AuditLog{f: f, prev: genesisHash}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var lineEnd int64 // offset just past the newline of the last scanned line
-	for sc.Scan() {
-		// +1 for the newline Scan strips. A final line without a newline
-		// deliberately overcounts here; the torn-tail check below compares
-		// against the real size, and a.end only advances for lines that
-		// parsed, so the fragment is never counted as durable.
-		lineEnd += int64(len(sc.Bytes())) + 1
-		var r AuditRecord
-		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Hash != "" {
-			a.seq, a.prev, a.end = r.Seq, r.Hash, lineEnd
-		} else if len(bytes.TrimSpace(sc.Bytes())) == 0 {
-			a.end = lineEnd // blank lines are tolerated by verification
-		}
-	}
-	if err := sc.Err(); err != nil {
-		f.Close()
-		return nil, err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	if a.end > st.Size() {
-		// The last record is whole and only its newline is missing. Appending
-		// after it as it stands would put two records on one line, and the
-		// chain would never verify again.
-		if _, err := f.WriteAt([]byte{'\n'}, st.Size()); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("audit: cannot finish the last line: %w", err)
-		}
-		log.Print("audit: the last record had lost its newline; added it back")
-	}
-	if tail := st.Size() - a.end; tail > 0 {
-		raw := make([]byte, int(min(tail, 4096)))
-		if _, err := f.ReadAt(raw, a.end); err == nil && !bytes.Contains(raw, []byte{'\n'}) {
-			if err := f.Truncate(a.end); err != nil {
-				f.Close()
-				return nil, fmt.Errorf("audit: cannot repair torn tail (%d bytes): %w", tail, err)
-			}
-			log.Printf("audit: repaired torn tail — truncated %d bytes of a partial record left by a crash", tail)
-		} else {
-			// Complete-but-invalid trailing lines: keep the bytes as
-			// evidence and append after them; verification will flag them.
-			a.end = st.Size()
-		}
-	}
-	if _, err := f.Seek(a.end, io.SeekStart); err != nil {
+	if err := a.resume(); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -162,6 +140,52 @@ func OpenAudit(path string) (*AuditLog, error) {
 	}
 	a.syncF, a.syncFn = sf, sf.Sync
 	return a, nil
+}
+
+// resume reads the trail to its end, repairs the last line and leaves the file
+// ready for the next record.
+func (a *AuditLog) resume() error {
+	rd := bufio.NewReaderSize(a.f, maxAuditLine)
+	line, damaged := 0, 0
+	for last := false; !last; {
+		raw, size, err := readAuditLine(rd)
+		if last = errors.Is(err, io.EOF); err != nil && !last {
+			return err
+		}
+		line++
+		var r AuditRecord
+		record := json.Unmarshal(raw, &r) == nil && r.Hash != ""
+		switch {
+		case record:
+			a.seq, a.prev = r.Seq, r.Hash
+			a.end += size
+			if last {
+				// Appending after it as it stands would put two records on one
+				// line, and the chain would never verify again.
+				if _, err := a.f.WriteAt([]byte{'\n'}, a.end); err != nil {
+					return fmt.Errorf("cannot finish the last line: %w", err)
+				}
+				a.end++
+				log.Print("audit: the last record had lost its newline; added it back")
+			}
+		case !last:
+			a.end += size
+			// Blank lines are tolerated by verification.
+			if damaged == 0 && (raw == nil || len(bytes.TrimSpace(raw)) > 0) {
+				damaged = line
+			}
+		case size > 0:
+			if err := a.f.Truncate(a.end); err != nil {
+				return fmt.Errorf("cannot remove a torn last line of %d bytes: %w", size, err)
+			}
+			log.Printf("audit: removed a torn last line of %d bytes, a record cut short by a crash", size)
+		}
+	}
+	if damaged > 0 {
+		log.Printf("WARNING: audit: line %d of %s is not a record, so the trail does not verify. It is kept, and new records follow it. Keep a copy of the file, then start a new one", damaged, a.f.Name())
+	}
+	_, err := a.f.Seek(a.end, io.SeekStart)
+	return err
 }
 
 // Emit appends one record. Failures are reported to the caller but must
@@ -288,34 +312,6 @@ func hashRecord(r *AuditRecord) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// lastLineIsTorn reports which line number a newline-less final fragment
-// occupies, or 0 when the file ends cleanly. It reads the file
-// independently of the caller's scanner position.
-func lastLineIsTorn(f *os.File) (int, error) {
-	st, err := f.Stat()
-	if err != nil || st.Size() == 0 {
-		return 0, err
-	}
-	last := make([]byte, 1)
-	if _, err := f.ReadAt(last, st.Size()-1); err != nil {
-		return 0, err
-	}
-	if last[0] == '\n' {
-		return 0, nil
-	}
-	// Count lines to identify the fragment's line number.
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return 0, err
-	}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	n := 0
-	for sc.Scan() {
-		n++
-	}
-	return n, sc.Err()
-}
-
 // VerifyAudit walks a trail file and reports the first chain break.
 func VerifyAudit(path string, out io.Writer) error {
 	f, err := os.Open(path)
@@ -323,46 +319,53 @@ func VerifyAudit(path string, out io.Writer) error {
 		return err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	rd := bufio.NewReaderSize(f, maxAuditLine)
 	prev, n, line := genesisHash, 0, 0
-	for sc.Scan() {
+	for last := false; !last; {
+		raw, size, err := readAuditLine(rd)
+		if last = errors.Is(err, io.EOF); err != nil && !last {
+			return err
+		}
 		line++
-		txt := strings.TrimSpace(sc.Text())
-		if txt == "" {
+		if raw != nil && len(bytes.TrimSpace(raw)) == 0 {
 			continue
 		}
-		var r AuditRecord
-		rdec := json.NewDecoder(strings.NewReader(txt))
-		rdec.UseNumber()
-		// The hash covers the fields a record has, so anything else on the line
-		// has to be refused here or it could be added without a trace.
-		rdec.DisallowUnknownFields()
-		err := rdec.Decode(&r)
-		if err == nil {
-			err = ensureNoTrailingData(rdec)
-		}
+		r, err := parseRecord(raw, size)
 		if err != nil {
 			// A newline-less final fragment is crash damage, not
 			// tampering — say so, or an operator reads a power cut as a
 			// breach. The server repairs it on its next start.
-			if last, lerr := lastLineIsTorn(f); lerr == nil && last == line {
-				return fmt.Errorf("line %d: final record is torn (no trailing newline — crash damage, repaired automatically on the next server start): %w", line, err)
+			if last {
+				return fmt.Errorf("line %d: final record is torn (it has no newline at its end, which is crash damage; the next server start repairs it): %w", line, err)
 			}
 			return fmt.Errorf("line %d: unparseable record: %w", line, err)
 		}
 		if r.Prev != prev {
 			return fmt.Errorf("line %d (seq %d): chain break — prev is %.12s…, expected %.12s…", line, r.Seq, r.Prev, prev)
 		}
-		if got := hashRecord(&r); got != r.Hash {
+		if got := hashRecord(r); got != r.Hash {
 			return fmt.Errorf("line %d (seq %d): record tampered — hash mismatch", line, r.Seq)
 		}
 		prev = r.Hash
 		n++
 	}
-	if err := sc.Err(); err != nil {
-		return err
-	}
 	fmt.Fprintf(out, "audit chain OK: %d records, tail %.12s…\n", n, prev)
 	return nil
+}
+
+// parseRecord is the verifier's strict reading of one line. The hash covers the
+// fields a record has, so anything else on the line has to be refused here or
+// it could be added without a trace.
+func parseRecord(raw []byte, size int64) (*AuditRecord, error) {
+	if raw == nil {
+		return nil, fmt.Errorf("%d bytes, longer than any record", size)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	dec.DisallowUnknownFields()
+	r := new(AuditRecord)
+	if err := dec.Decode(r); err != nil {
+		return nil, err
+	}
+	return r, ensureNoTrailingData(dec)
 }

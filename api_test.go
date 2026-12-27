@@ -384,6 +384,27 @@ func TestAPIValidationIsExhaustive(t *testing.T) {
 	}
 }
 
+// A client puts the message at the row the user sees. Blank rows are dropped
+// from what is stored, but they still count as rows of what was sent.
+func TestAPIErrorsNameTheRowThatWasSent(t *testing.T) {
+	ts := newAPI(t)
+	blank := map[string]any{"a": " ", "b": ""}
+	r := admin(t, ts, "POST", "/api/admin/accounts", map[string]any{"id": "x", "map": []any{
+		blank, map[string]any{"a": "ok", "b": "fine"}, blank, map[string]any{"a": "alone", "b": ""}, map[string]any{"a": "ok", "b": "twice"}}})
+	errs := r.fieldErrors(t)
+	if r.status != 400 || len(errs) != 2 || errs["map[3].b"] == "" || !strings.Contains(errs["map[4].a"], "already used by map[1]") {
+		t.Errorf("got %d %v", r.status, errs)
+	}
+	many := make([]any, 0, 2*maxMapPairs)
+	for i := range maxMapPairs {
+		many = append(many, blank, map[string]any{"a": "a" + itoa(i), "b": "b" + itoa(i)})
+	}
+	doc := admin(t, ts, "POST", "/api/admin/accounts", map[string]any{"id": "x", "map": many})
+	if doc.status != 201 || len(doc.json(t)["map"].([]any)) != maxMapPairs {
+		t.Errorf("%d rows and as many blank ones: %d %.200s", maxMapPairs, doc.status, doc.body)
+	}
+}
+
 func TestAPIAcceptsValidDocuments(t *testing.T) {
 	ts := newAPI(t)
 	acct := mustCreate(t, ts, map[string]any{
@@ -552,31 +573,17 @@ func TestAPIIngestValidation(t *testing.T) {
 
 	t.Run("correlation headers must be header-safe", func(t *testing.T) {
 		for _, tc := range []struct{ name, header, value string }{
-			{"idempotency crlf", "Idempotency-Key", "abc\r\nX-Evil: 1"},
-			{"request id control", "X-Request-Id", "abc\x00def"},
+			// Go's client sends none of the characters below 0x20, and its server
+			// takes none (livetest sends them over a bare socket). These two it
+			// does pass on.
+			{"idempotency with a space", "Idempotency-Key", "abc X-Evil: 1"},
+			{"request id beyond ASCII", "X-Request-Id", "abc\u00e9def"},
 			{"request id oversize", "X-Request-Id", strings.Repeat("k", maxCorrelationLen+1)},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				// Go's client refuses to transmit raw CR/LF, so build the
-				// header value through the map to bypass Set's checks where
-				// possible; oversize values always transmit.
-				req, err := http.NewRequest("POST", ts.URL+"/t/ing/a2b", strings.NewReader(`{"x":1}`))
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set("Authorization", "Bearer "+tok)
-				req.Header.Set("Content-Type", "application/json")
-				req.Header[tc.header] = []string{tc.value}
-				resp, err := http.DefaultClient.Do(req)
-				if err != nil {
-					// net/http refused to write it; the value never reaches
-					// any upstream, which is the outcome we want.
-					t.Skipf("client refused to transmit: %v", err)
-				}
-				defer resp.Body.Close()
-				b, _ := io.ReadAll(resp.Body)
-				if resp.StatusCode != 400 {
-					t.Errorf("want 400, got %d: %s", resp.StatusCode, b)
+				r := call(t, ts, "POST", "/t/ing/a2b", tok, `{"x":1}`, map[string]string{tc.header: tc.value})
+				if r.status != 400 || r.fieldErrors(t)[tc.header] == "" {
+					t.Errorf("want 400 naming %s, got %d: %s", tc.header, r.status, r.body)
 				}
 			})
 		}

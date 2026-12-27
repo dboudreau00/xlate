@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -142,6 +144,79 @@ func TestTranslate(t *testing.T) {
 	}
 }
 
+// A value whose destination is out of reach goes back under its own name. That
+// name may be the one another row delivers to: put back at once it replaced the
+// value that belongs there, or was replaced without a word, and which of the two
+// depended on the order of the rows. And it went back converted.
+func TestABlockedValue(t *testing.T) {
+	date := &Transform{Kind: "date", AFormat: "rfc3339", BFormat: "unix"}
+	for name, tc := range map[string]struct {
+		payload, want string
+		pairs         []FieldPair
+		blocked       []string
+		warning       string
+	}{
+		"its place is taken": {
+			`{"id":"A-1","ref":"R-9","customer":"Bob"}`, `{"id":"R-9","customer":"Bob"}`,
+			[]FieldPair{{A: "ref", B: "id"}, {A: "id", B: "customer.id"}}, []string{"id"}, `value for "customer.id" lost`,
+		},
+		"its place is taken by a field inside it": {
+			`{"who":"Bob","ref":"R-9","customer":"Eve"}`, `{"who":{"id":"R-9"},"customer":"Eve"}`,
+			[]FieldPair{{A: "who", B: "customer.name"}, {A: "ref", B: "who.id"}}, []string{"who"}, `value for "customer.name" lost`,
+		},
+		"its place is free": {
+			`{"id":"A-1","customer":"Bob"}`, `{"id":"A-1","customer":"Bob"}`,
+			[]FieldPair{{A: "ref", B: "id"}, {A: "id", B: "customer.id"}}, []string{"id"}, `value for "customer.id" left at source "id"`,
+		},
+		"it was a date": {
+			`{"at":"2026-08-06T12:00:00Z","when":"x"}`, `{"at":"2026-08-06T12:00:00Z","when":"x"}`,
+			[]FieldPair{{A: "at", B: "when.epoch", Transform: date}}, []string{"at"}, `value for "when.epoch" left at source "at"`,
+		},
+		"its place is out of reach too": {
+			`{"a":{"b":1},"q":5,"x":"in the way"}`, `{"a":5,"a.b":1,"x":"in the way"}`,
+			[]FieldPair{{A: "a.b", B: "x.y"}, {A: "q", B: "a"}}, []string{"a.b"}, `value for "x.y" left at source "a.b"`,
+		},
+		"it is a list": {
+			`{"lines":[{"sku":"s"}],"order":"x"}`, `{"lines":[{"sku":"s"}],"order":"x"}`,
+			[]FieldPair{{A: "lines[].sku", B: "order.items[].code"}}, []string{"lines"}, `value for "order.items" left at source "lines"`,
+		},
+		"it is a list and its place is taken": {
+			`{"lines":[{"sku":"s"}],"order":"x","ref":"R"}`, `{"lines":"R","order":"x"}`,
+			[]FieldPair{{A: "lines[].sku", B: "order.items[].code"}, {A: "ref", B: "lines"}}, []string{"lines"}, `value for "order.items" lost`,
+		},
+	} {
+		for _, reversed := range []bool{false, true} {
+			pairs := slices.Clone(tc.pairs)
+			if reversed {
+				slices.Reverse(pairs)
+			}
+			res := Translate(mustObj(t, tc.payload), pairs, AtoB, TranslateOptions{Strict: true})
+			if got := canon(t, res.Out); got != canon(t, mustObj(t, tc.want)) {
+				t.Errorf("%s (rows reversed: %v): got %s, want %s", name, reversed, got, tc.want)
+			}
+			if !slices.Equal(res.Blocked, tc.blocked) {
+				t.Errorf("%s: blocked %v, want %v", name, res.Blocked, tc.blocked)
+			}
+			if !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, tc.warning) }) {
+				t.Errorf("%s: no warning says %q: %q", name, tc.warning, res.Warnings)
+			}
+		}
+	}
+}
+
+// Moving the last field out of an object leaves it there, empty. To put a value
+// in its place loses nothing, so a map that lifts a field out of an object of
+// the same name must not warn about every message.
+func TestNoWarningForReplacingAnEmptyObject(t *testing.T) {
+	pairs := []FieldPair{{A: "customer", B: "customer.id"}}
+	for payload, warned := range map[string]int{`{"customer":{"id":"c"}}`: 0, `{"customer":{"id":"c","name":"n"}}`: 1} {
+		res := Translate(mustObj(t, payload), pairs, BtoA, TranslateOptions{})
+		if res.Warned != warned || canon(t, res.Out) != `{"customer":"c"}` {
+			t.Errorf("%s: %s with warnings %q, want %d", payload, canon(t, res.Out), res.Warnings, warned)
+		}
+	}
+}
+
 func TestNumericFidelity(t *testing.T) {
 	in := mustObj(t, `{"payment_id":9007199254740993}`) // > 2^53
 	res := Translate(in, []FieldPair{{A: "payment_id", B: "payment_proof"}}, AtoB, TranslateOptions{})
@@ -202,7 +277,7 @@ func TestStoreRoundTrip(t *testing.T) {
 	upd := created.clone()
 	upd.A.InboundToken = ""
 	upd.Name = "renamed"
-	after, err := s.Update(asInput(*upd))
+	after, _, err := s.Update(asInput(*upd))
 	if err != nil {
 		t.Fatal(err)
 	}

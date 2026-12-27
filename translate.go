@@ -112,11 +112,21 @@ type TranslateResult struct {
 	// When it is not empty Out must be refused, not forwarded: it carries
 	// the unconverted values the caller asked to be kept out.
 	Failed []string
+	// Blocked lists the source paths whose value could not go where the map
+	// says, because something that is not an object is in the way there. In a
+	// body the value stays under its source name, with a warning; a query must
+	// not travel like that, so its caller refuses it. (Those inside an array's
+	// elements are only warned about: a query has none.)
+	Blocked []string
 	// Refused names the arrays a row addresses that cannot be translated as
 	// mapped: too long, not an array, or holding something that is not an
 	// object. Like Failed it means Out must be refused, not forwarded; unlike
 	// Failed it holds whatever the mode, and Out is then the payload untouched.
 	Refused []FieldError
+
+	// beside names, as the sender wrote them, the fields that share the result
+	// with a top-level array. Only filled in when there is such an array.
+	beside []string
 }
 
 func (r *TranslateResult) warn(msg string) {
@@ -226,20 +236,15 @@ func (r *TranslateResult) checkArray(path string, v any) {
 // refuseStrays is the last check on a message whose result is a top-level
 // array: it can only be sent bare if it is all there is, and any other field
 // of the object it came from would be lost. Those fields are refused by name
-// rather than dropped.
+// rather than dropped. The name is the sender's: a mapped one already has the
+// other side's in Out, and that is not for the sender to read.
 func (r *TranslateResult) refuseStrays() {
 	if _, bare := r.Out[rootKey]; !bare || len(r.Out) == 1 {
 		return
 	}
-	names := make([]string, 0, len(r.Out)-1)
-	for k := range r.Out {
-		if k != rootKey {
-			names = append(names, k)
-		}
-	}
-	sort.Strings(names)
-	for _, k := range names {
-		r.refuse(k, "cannot sit beside a top-level array")
+	sort.Strings(r.beside)
+	for _, name := range r.beside {
+		r.refuse(name, "cannot sit beside a top-level array")
 	}
 }
 
@@ -269,9 +274,11 @@ func jsonType(v any) string {
 //
 // Semantics:
 //   - missing source: no-op for that pair
-//   - destination already exists: overwritten, recorded as a warning
+//   - destination already exists: overwritten, recorded as a warning unless it
+//     was an empty object
 //   - destination path crosses a non-object value: the value stays at its
-//     source path untranslated, warning — never dropped
+//     source path as it came, warning. Only when a mapped value has taken that
+//     place is it lost, with a warning that says so
 //   - intermediate objects on the destination path are created as needed
 //   - transform fails: the value passes untransformed with a warning; under
 //     Strict its source path is also recorded in Failed
@@ -355,9 +362,11 @@ func translate(payload map[string]any, pairs []FieldPair, dir Direction, opt Tra
 			hits = append(hits, hit{src: src, dst: dst, val: v, tr: p.Transform})
 		}
 	}
+	bare := false
 	for _, ah := range arrays {
 		if ah.found {
 			delPath(payload, ah.src)
+			bare = bare || ah.dst == rootKey
 		}
 	}
 
@@ -365,9 +374,31 @@ func translate(payload map[string]any, pairs []FieldPair, dir Direction, opt Tra
 	if opt.DropUnmapped {
 		out = map[string]any{}
 	}
+	if bare {
+		for k := range out {
+			res.beside = append(res.beside, k)
+		}
+		for _, h := range hits {
+			res.beside = append(res.beside, h.src)
+		}
+		for _, ah := range arrays {
+			if ah.found && ah.dst != rootKey {
+				res.beside = append(res.beside, pathName(ah.src))
+			}
+		}
+	}
 
-	// Phase 2: transform + assign.
+	// Phase 2: transform + assign. A value whose destination is out of reach
+	// goes back where it came from, but only after every other one has found its
+	// place: put back at once it could take the name another row is about to
+	// write, or has just written.
+	type stuck struct {
+		src, dst string
+		val      any
+	}
+	var blocked []stuck
 	for _, h := range hits {
+		val := h.val
 		if h.tr != nil {
 			v, err := h.tr.apply(h.val, dir)
 			if err != nil {
@@ -381,29 +412,18 @@ func translate(payload map[string]any, pairs []FieldPair, dir Direction, opt Tra
 					res.fail(h.src)
 				}
 			} else {
-				h.val = v
+				val = v
 			}
 		}
-		ok, warn := setPath(out, h.dst, h.val)
+		ok, warn := setPath(out, h.dst, val)
 		if warn != "" {
 			res.warn(warn)
 		}
 		if ok {
 			res.Applied++
 		} else {
-			// The destination was unreachable (an intermediate segment is
-			// not an object), but the value was already extracted in phase
-			// 1. Dropping it would silently delete a field this gateway
-			// exists to pass through — restore it at its source path
-			// instead, matching the transform fail-open rule: on any
-			// per-field failure the original data still flows.
-			if rok, _ := setPath(out, h.src, h.val); !rok {
-				// The source path is blocked too (its parent was consumed
-				// by another pair). Last resort: park the value under its
-				// full source path as a flat key so it survives the trip.
-				out[h.src] = h.val
-			}
-			res.warn("value for " + strconv.Quote(h.dst) + " left at source " + strconv.Quote(h.src))
+			// h.val, not val: what goes back is what the sender wrote.
+			blocked = append(blocked, stuck{h.src, h.dst, h.val})
 		}
 	}
 
@@ -419,10 +439,7 @@ func translate(payload map[string]any, pairs []FieldPair, dir Direction, opt Tra
 			res.warn(warn)
 		}
 		if !ok {
-			if rok, _ := setPath(out, ah.src, ah.val); !rok {
-				out[ah.src] = ah.val
-			}
-			res.warn("value for " + strconv.Quote(pathName(ah.dst)) + " left at source " + strconv.Quote(pathName(ah.src)))
+			blocked = append(blocked, stuck{ah.src, ah.dst, ah.val})
 			continue
 		}
 		elems, _ := ah.val.([]any)
@@ -434,6 +451,29 @@ func translate(payload map[string]any, pairs []FieldPair, dir Direction, opt Tra
 				res.absorb(elemName(ah.src, i), er)
 			}
 		}
+	}
+
+	// Dropping a blocked value would silently delete a field this gateway exists
+	// to pass through, so it goes back to its source path, matching the
+	// transform fail-open rule: on a per-field failure the original data still
+	// flows. Anything at that path by now is a mapped value, which the map
+	// promised to the other side, so it wins.
+	for _, b := range blocked {
+		src, dst := strconv.Quote(pathName(b.src)), strconv.Quote(pathName(b.dst))
+		if len(res.Blocked) < maxNotes {
+			res.Blocked = append(res.Blocked, pathName(b.src))
+		}
+		if _, taken := getPath(out, b.src); taken {
+			res.warn("value for " + dst + " lost: another field took the place of its source " + src)
+			continue
+		}
+		if ok, _ := setPath(out, b.src, b.val); !ok {
+			// The source path is blocked too (its parent was consumed by
+			// another pair). Last resort: park the value under its full source
+			// path as a flat key so it survives the trip.
+			out[b.src] = b.val
+		}
+		res.warn("value for " + dst + " left at source " + src)
 	}
 
 	res.Out = out
@@ -522,14 +562,17 @@ func delPath(m map[string]any, path string) {
 // setPath assigns val at a dot-path, creating intermediate objects.
 // Returns ok=false when an intermediate segment exists but is not an
 // object. A non-empty warn is returned both for that case and for a
-// successful overwrite of an existing destination.
+// successful overwrite of an existing destination. An empty object is not
+// worth one: moving the last field out of an object leaves it behind.
 func setPath(m map[string]any, path string, val any) (ok bool, warn string) {
 	parts := strings.Split(path, ".")
 	cur := m
 	for i, p := range parts {
 		if i == len(parts)-1 {
-			if _, exists := cur[p]; exists {
-				warn = "overwrote existing field " + strconv.Quote(path)
+			if was, exists := cur[p]; exists {
+				if obj, isMap := was.(map[string]any); !isMap || len(obj) > 0 {
+					warn = "overwrote existing field " + strconv.Quote(path)
+				}
 			}
 			cur[p] = val
 			return true, warn

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,20 +38,27 @@ type Server struct {
 	client     *http.Client
 	startedAt  time.Time
 	adminHTML  []byte
+	adminCSP   string
+	work       workSlots
 
-	// Admin-plane denials are audited coalesced: one record opens a
-	// window, repeats inside it are counted and reported when the next
-	// denial closes it. Uncoalesced, a flood of bad admin tokens would
-	// grow the trail (and fsync) once per probe.
-	adminDeniedMu    sync.Mutex
-	adminDeniedUntil time.Time
-	adminDeniedHeld  int
+	// Admin-plane denials are audited coalesced, per source address: one
+	// record opens a window, repeats inside it are counted, and the count is
+	// written once the window is over (see noteAdminDenied). Uncoalesced, a
+	// flood of bad admin tokens would grow the trail (and fsync) once per
+	// probe; one window for everybody let one address hide behind another.
+	adminDeniedMu sync.Mutex
+	adminDenied   map[string]*deniedWindow
 
 	// Accepted admin requests are coalesced too, per source address: the
 	// address, and until when it needs no further record.
 	adminSeenMu sync.Mutex
 	adminSeen   map[string]time.Time
 }
+
+// upstreamPing is how long an HTTP/2 connection to a destination may be silent
+// before it is asked for a sign of life, and how long that may take. A test
+// shortens it.
+var upstreamPing = 15 * time.Second
 
 func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, adminHTML []byte) *Server {
 	transport := &http.Transport{
@@ -69,18 +78,27 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
 		ForceAttemptHTTP2:   true,
+		// HTTP/2 puts every request to a destination on one connection. When its
+		// other end goes away without a word (a failover, a firewall that forgot
+		// the flow) nothing tells, and each request waits out its timeout on it
+		// until the system gives up, after about 15 minutes. So a silent one is
+		// asked, and replaced if it does not answer.
+		HTTP2: &http.HTTP2Config{SendPingTimeout: upstreamPing, PingTimeout: upstreamPing},
 	}
 	return &Server{
-		store:      store,
-		logs:       logs,
-		limiter:    NewRateLimiter(),
-		schemas:    NewSchemaStore(),
-		stats:      NewStats(),
-		adminSeen:  map[string]time.Time{},
-		adminToken: adminToken,
-		maxBody:    maxBody,
-		startedAt:  time.Now(),
-		adminHTML:  adminHTML,
+		store:       store,
+		logs:        logs,
+		limiter:     NewRateLimiter(),
+		schemas:     NewSchemaStore(),
+		stats:       NewStats(),
+		adminSeen:   map[string]time.Time{},
+		adminDenied: map[string]*deniedWindow{},
+		adminToken:  adminToken,
+		maxBody:     maxBody,
+		startedAt:   time.Now(),
+		adminHTML:   adminHTML,
+		adminCSP:    consoleCSP(adminHTML),
+		work:        newWorkSlots(),
 		client: &http.Client{
 			Transport: transport,
 			// Never follow redirects on forwarded requests; hand the 3xx
@@ -228,11 +246,14 @@ func (s *Server) recovered(next http.Handler) http.Handler {
 }
 
 // auditEmit shields the data plane from audit I/O failures: they are
-// loud in the server log but never fail a request.
-func (s *Server) auditEmit(actor, event string, detail map[string]any) {
-	if err := s.audit.Emit(actor, event, detail); err != nil {
+// loud in the server log but never fail a request. It reports whether the
+// record was written.
+func (s *Server) auditEmit(actor, event string, detail map[string]any) bool {
+	err := s.audit.Emit(actor, event, detail)
+	if err != nil {
 		log.Printf("AUDIT WRITE FAILED (%s): %v", event, err)
 	}
+	return err == nil
 }
 
 // auditRejected records an admin mutation that was refused, and answers
@@ -293,6 +314,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		entry.LatencyMs = time.Since(start).Milliseconds()
 		s.logs.Add(entry)
 		s.stats.Record(entry)
+		if entry.AccountKnown && !s.store.Has(id) {
+			// Deleted while this was in flight. The delete has cleared the
+			// counters already, or is about to; asked in this order, one of the
+			// two sees the other's work.
+			s.stats.Forget(id)
+		}
 	}()
 
 	ip := s.clientIP(r)
@@ -350,11 +377,28 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if from.InboundToken == "" || !tokenEqual(bearerFrom(r), from.InboundToken) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="xlate"`)
 		fail(http.StatusUnauthorized, "auth_invalid", "invalid token")
-		s.auditEmit("account:"+id, "ingest.denied", map[string]any{
-			"account": id, "dir": dirStr, "method": method, "ip": ip,
-		})
-		if info := s.trip.RecordDenied(id, ip); info != nil {
-			s.onTrip(info)
+		detail := map[string]any{"account": id, "dir": dirStr, "method": method, "ip": ip}
+		side := "a"
+		if dir == BtoA {
+			side = "b"
+		}
+		var trip *TripInfo
+		if s.store.Retired(id, side, bearerFrom(r)) {
+			// The token from before the last rotation. A partner that has not
+			// changed over yet is not guessing, and counting it would lock the
+			// account for both sides every time a token in use is rotated.
+			detail["reason"] = "retired_token"
+		} else if trip = s.trip.RecordDenied(id, ip); !s.store.Has(id) {
+			// Deleted meanwhile: an account made later under the same id must
+			// not begin with somebody else's refusals.
+			s.trip.Reset(id)
+			trip = nil
+		}
+		// Counted first, written second. The write waits for the disk, and every
+		// guess that arrived in the meantime used to get past the gate.
+		s.auditEmit("account:"+id, "ingest.denied", detail)
+		if trip != nil {
+			s.onTrip(trip)
 		}
 		return
 	}
@@ -405,6 +449,18 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// From here to the answer nothing is written for a while: a place to work in
+	// and the destination may each take longer than writeTimeout.
+	disarmWrite(w)
+	free, ok := s.work.take(r.Context(), len(body))
+	if !ok {
+		entry.Status, entry.Err = statusHungUp, "the caller hung up"
+		jsonErrorCode(w, http.StatusBadRequest, "bad_body", "could not read body")
+		return
+	}
+	defer free()
+	w = freeing{w, free}
+
 	// POST, PUT and PATCH carry a JSON object, or an array where a row of the
 	// map addresses one ("[].sku"). GET and DELETE carry no body, so their input
 	// is the query string, translated as the same kind of object.
@@ -432,6 +488,9 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			if rooted {
 				msg = "body must be a single JSON object or array"
 			}
+			if errors.Is(err, errNotUTF8) {
+				msg = "body must be encoded in UTF-8"
+			}
 			fail(http.StatusBadRequest, "bad_json", msg)
 			return
 		}
@@ -445,10 +504,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if acct.discovering() {
 		entry.shapeGen = s.logs.Gen()
 		entry.Fields = s.schemas.Observe(acct.ID, dir, payload)
-	} else if acct.DiscoverUntil != nil && s.schemas.Has(acct.ID) {
-		// The window ran out since the last request. Nobody may read the
-		// status for a long time, so this request does the forgetting.
-		s.forgetShapes(acct.ID)
+	}
+	if acct.DiscoverUntil != nil && s.schemas.Has(acct.ID) {
+		// The window may have run out since the last request, and nobody may read
+		// the status for a long time. Or it was closed since this request began,
+		// and then what was just written down came too late. Asked in this order,
+		// whoever is later, this or the one who closes it, does the forgetting.
+		s.forgetIfClosed(acct.ID)
 	}
 
 	// Checked after decoding so an unwired account still yields its
@@ -484,19 +546,39 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if len(tres.Failed) > 0 {
+	if query && acct.DropUnmapped {
+		// Translate has taken out of the payload what the map names. A parameter
+		// that is still there would be dropped, and a request without one of its
+		// filters asks for more than its sender meant: a DELETE for everything.
+		if err := unmappedParams(payload); err != nil {
+			entry.Status, entry.Err = http.StatusBadRequest, "query: parameter not mapped"
+			writeValidationError(w, err)
+			return
+		}
+	}
+	if len(tres.Failed) > 0 || (query && len(tres.Blocked) > 0) {
 		// Strict mode: nothing is forwarded. The sender is told which of its
 		// own fields could not be converted. Never the destination's names
 		// and never a value; the trail gets names only, like every record.
-		entry.Status = http.StatusUnprocessableEntity
+		//
+		// A parameter that cannot go where the map says would travel on under
+		// the name its sender gave it. In a query that is refused as well.
+		reason, paths := "transform", tres.Failed
+		msg, why := "one or more fields could not be converted to the destination's format", "value does not match its declared format"
 		entry.Err = "strict: transform refused"
+		if len(paths) == 0 {
+			reason, paths = "blocked", tres.Blocked
+			msg, why = "one or more parameters could not be placed as mapped", "another parameter is where the map puts this one"
+			entry.Err = "query: parameter blocked"
+		}
+		entry.Status = http.StatusUnprocessableEntity
 		s.auditEmit("account:"+id, "ingest.rejected", map[string]any{
-			"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": "transform", "fields": boundedPaths(tres.Failed),
+			"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": reason, "fields": boundedPaths(paths),
 		})
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"error":  "one or more fields could not be converted to the destination's format",
+			"error":  msg,
 			"code":   "transform_failed",
-			"fields": transformFieldErrors(tres.Failed),
+			"fields": pathErrors(paths, why),
 		})
 		return
 	}
@@ -548,19 +630,33 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	// Correlation headers pass through untouched (validated above).
 	for _, h := range correlationHeaders {
-		if v := r.Header.Get(h); v != "" {
-			req.Header.Set(h, v)
+		v := r.Header.Get(h)
+		if v == "" {
+			continue
 		}
+		if h == idempotencyKey {
+			// net/http takes a request with this header for one it may send
+			// again by itself, once for every idle connection that breaks before
+			// an answer. The destination acts each time, and one record shows
+			// for all of them. It knows the header by this spelling only, and to
+			// whoever receives it the letter case means nothing.
+			h = strings.ToLower(h)
+		}
+		req.Header[h] = []string{v}
 	}
 
-	disarmWrite(w) // the destination may take longer than writeTimeout
+	free()
 	resp, err := s.client.Do(req)
+	if err != nil && r.Context().Err() != nil {
+		s.hungUp(w, &entry, id, dirStr, method)
+		return
+	}
 	if err != nil {
 		// Detail goes to activity/audit logs only; the caller is the
 		// opposite party and does not need our internal topology.
 		// net/http embeds the request URL in the error, and target URLs
 		// can carry a credential in the query; redact before it is stored.
-		redacted := truncate(redactTargetErr(err, to.TargetURL), 240)
+		redacted := truncate(redactErr(err, to.TargetURL), 240)
 		entry.Status = http.StatusBadGateway
 		entry.Err = redacted
 		s.auditEmit("account:"+id, "ingest.error", map[string]any{
@@ -587,6 +683,10 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, s.maxBody+1))
+	if err != nil && r.Context().Err() != nil {
+		s.hungUp(w, &entry, id, dirStr, method)
+		return
+	}
 	if err != nil {
 		unusable("read", "upstream_read", "error reading upstream response")
 		return
@@ -597,6 +697,44 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	entry.RespBytes = len(respBody)
 
+	// refuse withholds an answer the caller could not read in its own words. The
+	// destination has already acted on the request, so this cannot undo it. It
+	// keeps a value in the wrong representation, or the destination's own field
+	// names, from reaching the caller, who is told that the answer was unusable
+	// and nothing about it. An answer that itself refuses the request keeps its
+	// status: as a 502 it would look like a failure worth trying again.
+	refuse := func(reason string, fields []string, why string) {
+		status := http.StatusBadGateway
+		if resp.StatusCode >= 400 {
+			status = resp.StatusCode
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				w.Header().Set("Retry-After", ra)
+			}
+		}
+		entry.Status, entry.Err = status, why
+		detail := map[string]any{
+			"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": reason, "upstream": resp.StatusCode,
+		}
+		if len(fields) > 0 {
+			detail["fields"] = fields
+		}
+		s.auditEmit("account:"+id, "ingest.rejected", detail)
+		jsonErrorCode(w, status, "upstream_invalid", "upstream response could not be converted")
+	}
+
+	// A relayed redirect keeps its Location, or the caller gets a bare 3xx it
+	// cannot act on. But a server that redirects repeats the query it was called
+	// with, in the Location and often in the body, and the target's own query is
+	// where an operator may have put a credential. So with one there, the
+	// Location goes without a query and the body does not go at all.
+	location := ""
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		location = resp.Header.Get("Location")
+		if hasQuery(to.TargetURL) {
+			location, respBody = withoutQuery(location), nil
+		}
+	}
+
 	// Reverse-map JSON object responses so the caller reads its own
 	// vocabulary on the return leg. Anything else passes through raw. The body
 	// decides, not its label: frameworks send JSON as text/plain, as text/html
@@ -606,42 +744,57 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	ct := resp.Header.Get("Content-Type")
 	outResp := respBody
 	rooted := addressesRoot(acct.Map, dir.Reverse())
-	// A byte order mark is not part of the document, and the decoder refuses
-	// it. Bytes that are not UTF-8 it would turn into U+FFFD, so a body with
-	// any is relayed as it came.
+	// A byte order mark is not part of the document, and the decoder refuses it.
 	doc := bytes.TrimPrefix(respBody, utf8BOM)
-	if first := leadingByte(doc); (first == '{' || (rooted && first == '[')) && utf8.Valid(doc) {
-		if rm, err := decodeBody(doc, rooted); err == nil {
+	// Compressed in a way net/http did not ask for and does not undo, a body
+	// cannot be told apart from a document, let alone read. The label alone does
+	// not say so: some servers put the character set there, or "none". Text is
+	// not compressed, and what is compressed is not text.
+	encoding := resp.Header.Get("Content-Encoding")
+	unread := encoding != "" && !strings.EqualFold(encoding, "identity") && !utf8.Valid(respBody)
+	if unread {
+		w.Header().Set("Content-Encoding", encoding)
+	}
+	if first := leadingByte(doc); !unread && (first == '{' || (rooted && first == '[')) {
+		free, ok := s.work.take(r.Context(), len(doc))
+		if !ok {
+			s.hungUp(w, &entry, id, dirStr, method)
+			return
+		}
+		defer free()
+		w = freeing{w, free}
+		rm, err := decodeBody(doc, rooted)
+		if unread = err != nil; !unread {
 			rr := Translate(rm, acct.Map, dir.Reverse(), TranslateOptions{Strict: acct.StrictTransforms})
-			if len(rr.Failed) > 0 || len(rr.Refused) > 0 {
-				// The destination has already acted on the request, so this
-				// cannot undo it. It keeps a value in the wrong
-				// representation, or an array in the destination's own field
-				// names, from reaching the caller, who is told the response
-				// was unusable, in no vocabulary but its own.
-				reason, fields, why := "response_transform", boundedPaths(rr.Failed), "strict: response transform refused"
-				if len(rr.Refused) > 0 {
-					reason, fields, why = "response_array", refusalPaths(boundedRefusals(rr.Refused)), "array: response refused"
-				}
-				entry.Status = http.StatusBadGateway
-				entry.Err = why
-				entry.Warnings += rr.Warned
-				s.auditEmit("account:"+id, "ingest.rejected", map[string]any{
-					"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": reason,
-					"upstream": resp.StatusCode, "fields": fields,
-				})
-				jsonErrorCode(w, http.StatusBadGateway, "upstream_invalid", "upstream response could not be converted")
+			// Return-leg warnings count too. Dropping them made a permanently
+			// broken response format invisible: the value failed open on every
+			// request and nothing said so.
+			entry.Warnings += rr.Warned
+			if len(rr.Refused) > 0 {
+				refuse("response_array", refusalPaths(boundedRefusals(rr.Refused)), "array: response refused")
+				return
+			}
+			if len(rr.Failed) > 0 {
+				refuse("response_transform", boundedPaths(rr.Failed), "strict: response transform refused")
 				return
 			}
 			if b, err := json.Marshal(bodyOf(rr.Out)); err == nil {
 				outResp = b
 				entry.Applied += rr.Applied
-				// Return-leg warnings count too. Dropping them made a
-				// permanently broken response format invisible: the value
-				// failed open on every request and nothing said so.
-				entry.Warnings += rr.Warned
 			}
 		}
+		free()
+	}
+	if unread && len(acct.Map) > 0 {
+		// It may well be a document in the destination's field names, with its
+		// values unconverted. That is what strict is there to stop; without it
+		// the answer crosses as it came, and the warning says so.
+		if acct.StrictTransforms {
+			w.Header().Del("Content-Encoding")
+			refuse("response_unreadable", nil, "strict: response could not be read")
+			return
+		}
+		entry.Warnings++
 	}
 
 	if ct != "" {
@@ -649,15 +802,10 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Content-Type", "application/json")
 	}
-	// A relayed redirect must keep its Location or the caller gets a bare
-	// 3xx it cannot act on (the redirect body names the target anyway, so
-	// stripping the header hid nothing). Retry-After likewise carries the
-	// actionable half of a relayed 429/503.
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		if loc := resp.Header.Get("Location"); loc != "" {
-			w.Header().Set("Location", loc)
-		}
+	if location != "" {
+		w.Header().Set("Location", location)
 	}
+	// The actionable half of a relayed 429 or 503.
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		w.Header().Set("Retry-After", ra)
 	}
@@ -675,6 +823,22 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	_, _ = pacedWriter{w}.Write(outResp)
 }
 
+// statusHungUp is how the activity log shows a request whose caller did not
+// wait for the answer. It is the number nginx uses for it.
+const statusHungUp = 499
+
+// hungUp records a forward that ended because its caller went away. The
+// destination has the request and may have acted on it. It is not at fault, so
+// this must not count as one of its failures. What is written reaches only a
+// caller that closed its sending side and still listens.
+func (s *Server) hungUp(w http.ResponseWriter, entry *LogEntry, id, dir, method string) {
+	entry.Status, entry.Err = statusHungUp, "the caller hung up"
+	s.auditEmit("account:"+id, "ingest.error", map[string]any{
+		"account": id, "dir": dir, "method": method, "kind": "caller_gone",
+	})
+	jsonErrorCode(w, http.StatusBadGateway, "upstream_failed", "upstream request failed")
+}
+
 // onTrip runs the tripwire procedure: audit first (fsynced), then alert,
 // then the configured containment action. Ordering is deliberate — the
 // forensic record must exist before anything that can fail or block.
@@ -690,11 +854,16 @@ func (s *Server) onTrip(info *TripInfo) {
 		Status: http.StatusTooManyRequests,
 		Err:    fmt.Sprintf("tripwire: %d refused attempts in %s (mode %s)", info.Count, s.trip.Window, action),
 	})
+	taken := map[string]string{"lock": "ingest locked", "freeze": "account disabled", "alert": "none"}[action]
 	if action == "freeze" {
 		// Only the flag is written. The request's copy of the account
 		// predates its own fsyncs and any admin rotate or edit since.
 		if err := s.store.SetEnabled(info.Account, false); err != nil {
-			log.Printf("tripwire freeze failed for %s: %v", info.Account, err)
+			// The account has to be closed all the same, and whoever gets the
+			// alert must not be told that it is frozen.
+			s.trip.Lock(info.Account)
+			taken = "account could not be disabled; ingest locked instead"
+			log.Printf("tripwire freeze failed for %s, locked instead: %v", info.Account, err)
 			s.auditEmit("system", "tripwire.freeze_failed", map[string]any{"account": info.Account, "err": err.Error()})
 		} else {
 			s.auditEmit("system", "account.frozen", map[string]any{"account": info.Account, "by": "tripwire"})
@@ -708,8 +877,8 @@ func (s *Server) onTrip(info *TripInfo) {
 		"count":        info.Count,
 		"window_sec":   int(s.trip.Window.Seconds()),
 		"mode":         action,
-		"action_taken": map[string]string{"lock": "ingest locked", "freeze": "account disabled", "alert": "none"}[action],
-		"lock_sec":     int(s.trip.LockFor.Seconds()),
+		"action_taken": taken,
+		"lock_sec":     int(s.trip.lockFor().Seconds()),
 		"first_at":     info.FirstAt.UTC().Format(time.RFC3339),
 		"last_at":      info.LastAt.UTC().Format(time.RFC3339),
 		"top_ips":      info.TopIPs,
@@ -739,11 +908,20 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	s.auditEmit("admin", "account.create", map[string]any{
-		"account": out.ID, "name": out.Name, "enabled": out.Enabled, "map_size": len(out.Map),
-		"a_methods": out.A.methodList(), "b_methods": out.B.methodList(),
-	})
+	s.auditEmit("admin", "account.create", accountDetail(out))
 	writeJSON(w, http.StatusCreated, out)
+}
+
+// accountDetail is what the trail says about an account that was made or
+// changed. Where the traffic goes is part of it, but only as far as the host:
+// the rest of a target URL can hold a credential. A name can hold characters
+// that change how a terminal shows the line.
+func accountDetail(a *Account) map[string]any {
+	return map[string]any{
+		"account": a.ID, "name": safeLogValue(a.Name, 4*maxNameLen), "enabled": a.Enabled, "map_size": len(a.Map),
+		"a_methods": a.A.methodList(), "b_methods": a.B.methodList(),
+		"a_target": redactURL(a.A.TargetURL), "b_target": redactURL(a.B.TargetURL),
+	}
 }
 
 func (s *Server) handleTripwireReset(w http.ResponseWriter, r *http.Request) {
@@ -783,7 +961,7 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.ID = r.PathValue("id") // path is authoritative; IDs are immutable
-	out, err := s.store.Update(&in)
+	out, changed, err := s.store.Update(&in)
 	if err != nil {
 		if isRejection(err) {
 			s.auditRejected(w, r, in.ID, err)
@@ -792,10 +970,14 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	s.auditEmit("admin", "account.update", map[string]any{
-		"account": out.ID, "name": out.Name, "enabled": out.Enabled, "map_size": len(out.Map),
-		"a_methods": out.A.methodList(), "b_methods": out.B.methodList(),
-	})
+	if out.Enabled && slices.Contains(changed, "enabled") {
+		// After a freeze this is what brings the account back, and it has to
+		// bring its tripwire back as well.
+		s.trip.Rearm(out.ID)
+	}
+	detail := accountDetail(out)
+	detail["changed"] = changed
+	s.auditEmit("admin", "account.update", detail)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -853,13 +1035,19 @@ func (s *Server) forgetShapes(id string) {
 	}
 }
 
+// forgetIfClosed drops them unless the window is open now. It asks the store:
+// a request's own copy of the account can be older than the window.
+func (s *Server) forgetIfClosed(id string) {
+	if acct, ok := s.store.Get(id); !ok || !acct.discovering() {
+		s.forgetShapes(id)
+	}
+}
+
 // forgetExpiredShapes does it for every account whose window has run out.
 // Nothing happens at that moment, so whatever next shows shapes checks first.
 func (s *Server) forgetExpiredShapes() {
 	for _, id := range s.schemas.Accounts() {
-		if acct, ok := s.store.Get(id); !ok || !acct.discovering() {
-			s.forgetShapes(id)
-		}
+		s.forgetIfClosed(id)
 	}
 }
 
@@ -983,12 +1171,14 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	} else if dirOK {
 		rooted := addressesRoot(acct.Map, dir)
 		var err error
-		if payload, err = decodeBody(in.Payload, rooted); err != nil {
-			if rooted {
-				ve.add("payload", "must be a JSON object or array")
-			} else {
-				ve.add("payload", "must be a JSON object")
-			}
+		payload, err = decodeBody(in.Payload, rooted)
+		switch {
+		case errors.Is(err, errNotUTF8):
+			ve.add("payload", "must be encoded in UTF-8")
+		case err != nil && rooted:
+			ve.add("payload", "must be a JSON object or array")
+		case err != nil:
+			ve.add("payload", "must be a JSON object")
 		}
 	}
 	if len(ve) > 0 {
@@ -1032,7 +1222,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	s.forgetExpiredShapes()
 	entries := s.logs.List(r.URL.Query().Get("account"), limit)
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "size": len(s.logs.buf)})
 }
 
 // handleStats powers the dashboard: lifetime counters for this node
@@ -1062,9 +1252,21 @@ func (s *Server) handleAdminUI(w http.ResponseWriter, _ *http.Request) {
 	// frame-ancestors does not fall back to default-src; without it any
 	// origin could frame the console around the admin-token prompt.
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", s.adminCSP)
 	_, _ = pacedWriter{w}.Write(s.adminHTML)
+}
+
+// consoleCSP lets the console run its own script and no other: none that came in
+// with an account's name or a partner's field, and no inline handler. The hash is
+// taken from the page that is served, so it cannot fall behind it.
+func consoleCSP(page []byte) string {
+	_, script, _ := bytes.Cut(page, []byte("<script>"))
+	script, _, _ = bytes.Cut(script, []byte("</script>"))
+	// A browser hashes the script as it parsed it, and it reads \r\n as \n. A
+	// checkout on Windows may have put those there.
+	sum := sha256.Sum256(bytes.ReplaceAll(script, []byte("\r\n"), []byte("\n")))
+	return "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) +
+		"'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
 // ---------------------------------------------------------------------------
@@ -1081,6 +1283,7 @@ func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		s.noteAdminAccess(r)
+		s.settleDenied(time.Now())
 		h(w, r)
 	}
 }
@@ -1112,26 +1315,95 @@ func (s *Server) noteAdminAccess(r *http.Request) {
 	}
 	s.adminSeen[ip] = now.Add(adminAccessWindow)
 	s.adminSeenMu.Unlock()
-	s.auditEmit("admin", "admin.access", map[string]any{"ip": ip})
+	if !s.auditEmit("admin", "admin.access", map[string]any{"ip": ip}) {
+		// Not on the trail, so not seen. (Set before the write, so that two
+		// requests at once leave one record.)
+		s.adminSeenMu.Lock()
+		delete(s.adminSeen, ip)
+		s.adminSeenMu.Unlock()
+	}
+}
+
+const adminDeniedWindow = 10 * time.Second
+
+// manyAddresses stands for every address past the first maxAdminSeen that send
+// bad admin tokens at the same time.
+const manyAddresses = "(many)"
+
+// deniedWindow counts the denials of one address that got no record.
+type deniedWindow struct {
+	until time.Time
+	held  int
+}
+
+// endDenied takes out the windows that are over by now and returns what they
+// held, by address.
+func (s *Server) endDenied(now time.Time) map[string]int {
+	held := map[string]int{}
+	for ip, d := range s.adminDenied {
+		if !now.Before(d.until) {
+			if d.held > 0 {
+				held[ip] = d.held
+			}
+			delete(s.adminDenied, ip)
+		}
+	}
+	return held
+}
+
+// recordHeld writes down denials whose address has gone quiet since, in one
+// record however many addresses there are.
+func (s *Server) recordHeld(held map[string]int) {
+	if len(held) == 0 {
+		return
+	}
+	total := 0
+	for _, n := range held {
+		total += n
+	}
+	s.auditEmit("admin", "admin.denied", map[string]any{"suppressed": total, "top_ips": topIPs(held, maxLoggedFields)})
+}
+
+// settleDenied writes down what the windows held that are over by now. A process
+// about to end gives a time when they all are.
+func (s *Server) settleDenied(now time.Time) {
+	s.adminDeniedMu.Lock()
+	held := s.endDenied(now)
+	s.adminDeniedMu.Unlock()
+	s.recordHeld(held)
 }
 
 // noteAdminDenied records a failed admin authentication. The data plane
-// audits every denial; the admin plane coalesces to one record per 10s
-// window (with a suppressed count) because the admin token is a single
-// credential — per-attempt records add flood surface, not signal.
+// audits every denial; the admin plane coalesces to one record per address and
+// 10s window because the admin token is a single credential: per-attempt
+// records add flood surface, not signal. The ones held back are counted, and
+// once the window is over the count goes out with the next record of that
+// address, or with whatever else happens next on the admin plane.
 func (s *Server) noteAdminDenied(r *http.Request) {
 	ip := s.clientIP(r)
-	s.adminDeniedMu.Lock()
 	now := time.Now()
-	if now.Before(s.adminDeniedUntil) {
-		s.adminDeniedHeld++
-		s.adminDeniedMu.Unlock()
+	s.adminDeniedMu.Lock()
+	d := s.adminDenied[ip]
+	var over map[string]int
+	if d == nil || !now.Before(d.until) {
+		over = s.endDenied(now)
+		if d = nil; len(s.adminDenied) >= maxAdminSeen {
+			ip = manyAddresses
+			d = s.adminDenied[ip]
+		}
+	}
+	if d != nil {
+		d.held++
+	} else {
+		s.adminDenied[ip] = &deniedWindow{until: now.Add(adminDeniedWindow)}
+	}
+	s.adminDeniedMu.Unlock()
+	held := over[ip]
+	delete(over, ip)
+	s.recordHeld(over)
+	if d != nil {
 		return
 	}
-	held := s.adminDeniedHeld
-	s.adminDeniedHeld = 0
-	s.adminDeniedUntil = now.Add(10 * time.Second)
-	s.adminDeniedMu.Unlock()
 
 	// The path is client-controlled and %0A survives URL decoding, so it
 	// is neutralised before it reaches the process log.
@@ -1164,6 +1436,57 @@ func tokenEqual(candidate, want string) bool {
 	hw := sha256.Sum256([]byte(want))
 	return subtle.ConstantTimeCompare(hc[:], hw[:]) == 1
 }
+
+const (
+	// A body under largeBody is cheap to work on and has places of its own, so
+	// that it never waits behind large ones.
+	largeBody  = 64 << 10
+	largeSlots = 4
+	smallSlots = 32
+)
+
+// workSlots limits how many messages are decoded, translated and encoded at one
+// time. In that state a message takes up to 75 times its size in memory, and one
+// partner sending a hundred large ones at once took 7 GB. The limits are fixed
+// numbers because the work does not get faster beyond a few at a time, and the
+// number of CPUs Go reports says nothing about how much memory there is.
+type workSlots struct{ small, large chan struct{} }
+
+func newWorkSlots() workSlots {
+	return workSlots{small: make(chan struct{}, smallSlots), large: make(chan struct{}, largeSlots)}
+}
+
+// take waits for a place for a body of size bytes and returns what gives it
+// back, which may be called more than once. It reports false if the caller goes
+// away first. A place is for work alone: held during a forward or a write it
+// would let one slow party stop all the others.
+func (ws workSlots) take(ctx context.Context, size int) (free func(), ok bool) {
+	slots := ws.small
+	if size >= largeBody {
+		slots = ws.large
+	}
+	select {
+	case slots <- struct{}{}:
+		return sync.OnceFunc(func() { <-slots }), true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+// freeing gives a place in workSlots back when an answer begins, whichever
+// branch writes it, so that a client slow to read holds none.
+type freeing struct {
+	http.ResponseWriter
+	free func()
+}
+
+func (f freeing) WriteHeader(code int) {
+	f.free()
+	f.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the write deadline.
+func (f freeing) Unwrap() http.ResponseWriter { return f.ResponseWriter }
 
 func readLimited(w http.ResponseWriter, r *http.Request, max int64) ([]byte, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, max)
@@ -1307,13 +1630,13 @@ func boundedPaths(paths []string) []string {
 	return out
 }
 
-// transformFieldErrors reports strict-mode failures in the same shape as
-// every other field-level error.
-func transformFieldErrors(paths []string) []FieldError {
+// pathErrors reports paths that share one problem in the same shape as every
+// other field-level error.
+func pathErrors(paths []string, why string) []FieldError {
 	bounded := boundedPaths(paths)
 	out := make([]FieldError, len(bounded))
 	for i, p := range bounded {
-		out[i] = FieldError{Field: p, Message: "value does not match its declared format"}
+		out[i] = FieldError{Field: p, Message: why}
 	}
 	return out
 }

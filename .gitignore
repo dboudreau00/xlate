@@ -14,12 +14,18 @@ xlate.state.json.tmp
 *.state.json
 *.state.json.tmp
 
-# The admin token, as DEPLOYMENT.md has you create it for Docker
+# Held by a running xlate, empty
+*.lock
+
+# The secrets and the start command, as DEPLOYMENT.md has you create them for
+# Docker
 *.env
+run-xlate.sh
 
 # Audit trail
 xlate.audit.jsonl
 *.audit.jsonl
+*.audit.jsonl.gz
 
 # Release archives
 *.zip

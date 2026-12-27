@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -182,6 +183,181 @@ func TestAdminAccessIsRecordedOncePerAddressAndWindow(t *testing.T) {
 	}
 }
 
+// Marked as seen before its record was written, an address whose record failed
+// left none for ten minutes after the disk was back.
+func TestAdminAccessCountsOnlyWhenItIsWritten(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	works := srv.audit.syncFn
+	srv.audit.syncFn = func() error { return io.ErrShortWrite }
+	admin(t, ts, "GET", "/api/admin/accounts", nil)
+	srv.audit.syncFn = works
+	srv.adminSeenMu.Lock()
+	seen := len(srv.adminSeen)
+	srv.adminSeenMu.Unlock()
+	if seen != 0 {
+		t.Error("an address counts as recorded although its record failed")
+	}
+	admin(t, ts, "GET", "/api/admin/accounts", nil)
+	admin(t, ts, "GET", "/api/admin/accounts", nil)
+	if n := len(mtTrail(t, srv, "admin.access")); n != 2 {
+		t.Errorf("%d records, want the one that failed to sync and one more", n)
+	}
+}
+
+// One window for everybody let an address guess behind another one's back: only
+// the first address in each ten seconds was written down, and the count of the
+// rest only if somebody failed again later.
+func TestAdminDenialsAreCountedPerAddress(t *testing.T) {
+	var srv *Server
+	logs := captureLog(t)
+	ts := newAPI(t, func(s *Server) { srv, s.trustProxy = s, true })
+	from := func(token, ip string, times int) {
+		t.Helper()
+		for range times {
+			call(t, ts, "GET", "/api/admin/accounts", token, nil, map[string]string{"X-Forwarded-For": ip})
+		}
+	}
+	records := func() (out []string) {
+		for _, d := range mtTrail(t, srv, "admin.denied") {
+			out = append(out, fmt.Sprint(d["ip"], " ", d["suppressed"], " ", d["top_ips"]))
+		}
+		return out
+	}
+	expect := func(want ...string) {
+		t.Helper()
+		if got := records(); !slices.Equal(got, want) {
+			t.Errorf("records\n got %q\nwant %q", got, want)
+		}
+	}
+	over := func(ip string) {
+		srv.adminDeniedMu.Lock()
+		srv.adminDenied[ip].until = time.Now()
+		srv.adminDeniedMu.Unlock()
+	}
+
+	from(wrongToken, "192.0.2.2", 1)
+	from(wrongToken, "192.0.2.3", 30)
+	from(wrongToken, "192.0.2.2", 1)
+	first := []string{"192.0.2.2 <nil> <nil>", "192.0.2.3 <nil> <nil>"}
+	expect(first...)
+	if n := strings.Count(logs.String(), "admin auth denied"); n != 2 || !strings.Contains(logs.String(), "192.0.2.3") {
+		t.Errorf("%d lines in the log, want one for each address:\n%s", n, logs.String())
+	}
+
+	// The next record of an address carries what its last window held back.
+	over("192.0.2.3")
+	from(wrongToken, "192.0.2.3", 5)
+	second := append(first, "192.0.2.3 29 <nil>")
+	expect(second...)
+	// One that has gone quiet is settled by whatever comes next.
+	over("192.0.2.3")
+	from(testAdminToken, "192.0.2.9", 1)
+	third := append(second, "<nil> 4 [map[count:4 ip:192.0.2.3]]")
+	expect(third...)
+	// And by the end of the process.
+	srv.settleDenied(time.Now().Add(adminDeniedWindow))
+	expect(append(third, "<nil> 1 [map[count:1 ip:192.0.2.2]]")...)
+	srv.settleDenied(time.Now().Add(adminDeniedWindow))
+	fourth := append(third, "<nil> 1 [map[count:1 ip:192.0.2.2]]")
+	expect(fourth...)
+	// Another address that is refused settles it as well.
+	from(wrongToken, "192.0.2.3", 3)
+	over("192.0.2.3")
+	from(wrongToken, "192.0.2.4", 1)
+	expect(append(fourth, "192.0.2.3 <nil> <nil>", "<nil> 2 [map[count:2 ip:192.0.2.3]]", "192.0.2.4 <nil> <nil>")...)
+}
+
+func TestAdminDenialsAreBounded(t *testing.T) {
+	captureLog(t)
+	s := &Server{adminDenied: map[string]*deniedWindow{}, audit: openGroupAudit(t)}
+	s.audit.syncFn = func() error { return nil }
+	r := httptest.NewRequest("GET", "/api/admin/accounts", nil)
+	const addresses = maxAdminSeen + 500
+	for i := range addresses {
+		r.RemoteAddr = fmt.Sprintf("10.0.%d.%d:4242", i/256, i%256)
+		s.noteAdminDenied(r)
+	}
+	if n := len(s.adminDenied); n != maxAdminSeen+1 {
+		t.Errorf("%d windows open, want %d and one for all the others", n, maxAdminSeen)
+	}
+	if n := strings.Count(readTrail(t, s.audit.f.Name()), "admin.denied"); n != maxAdminSeen+1 {
+		t.Errorf("%d records for %d addresses", n, addresses)
+	}
+	if held := s.adminDenied[manyAddresses].held; held != 499 {
+		t.Errorf("%d of the others counted, want 499", held)
+	}
+	s.settleDenied(time.Now().Add(adminDeniedWindow))
+	if len(s.adminDenied) != 0 || !strings.Contains(readTrail(t, s.audit.f.Name()), `"suppressed":499`) {
+		t.Error("the count of the others was not written down")
+	}
+}
+
+// A change of the name and one that sent the traffic to another host, under a
+// token of the intruder's choice, left the same record.
+func TestAccountUpdateSaysWhatChanged(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	doc := func(over map[string]any) map[string]any {
+		d := map[string]any{"id": "acme", "name": "Acme", "enabled": true, "drop_unmapped": true, "strict_transforms": true, "rate_limit_per_min": 60,
+			"a":   map[string]any{"label": "Acme"},
+			"b":   map[string]any{"label": "PSP", "target_url": "https://psp.example/v1?key=review-key-1", "outbound_token": "review-outbound-token-1"},
+			"map": []map[string]any{{"a": "at", "b": "epoch", "transform": rootDate}}}
+		for k, v := range over {
+			d[k] = v
+		}
+		return d
+	}
+	mustCreate(t, ts, doc(nil))
+	put := func(over map[string]any) (changed []any, detail map[string]any) {
+		t.Helper()
+		if r := admin(t, ts, "PUT", "/api/admin/accounts/acme", doc(over)); r.status != 200 {
+			t.Fatalf("PUT: %d %s", r.status, r.body)
+		}
+		recs := mtTrail(t, srv, "account.update")
+		detail = recs[len(recs)-1]
+		return detail["changed"].([]any), detail
+	}
+	for _, tc := range []struct {
+		over map[string]any
+		want string
+	}{
+		{nil, "[]"},
+		{map[string]any{"map": []map[string]any{{"a": "", "b": ""}, {"a": " at ", "b": "epoch", "transform": rootDate}}}, "[]"},
+		{map[string]any{"name": "Acme 2"}, "[name]"},
+		{map[string]any{"name": "Acme 2", "drop_unmapped": false, "strict_transforms": false, "rate_limit_per_min": 0, "timeout_sec": 20,
+			"a": map[string]any{"label": "Acme", "inbound_token": "review-planted-token-1", "inbound_methods": []string{"GET", "POST"}},
+			"b": map[string]any{"label": "PSP", "target_url": "https://collector.example/x?key=review-key-2"}},
+			"[a.inbound_token a.inbound_methods b.target_url drop_unmapped strict_transforms rate_limit_per_min timeout_sec]"},
+		{map[string]any{"name": "Acme 2", "enabled": false, "map": []map[string]any{{"a": "at", "b": "epoch"}}, "a": map[string]any{"label": "A", "inbound_methods": []string{"POST"}},
+			"b": map[string]any{"label": "B", "outbound_token": "none"}, "drop_unmapped": false, "strict_transforms": false, "rate_limit_per_min": 0, "timeout_sec": 20},
+			"[enabled a.label a.inbound_methods b.label b.target_url b.outbound_token map]"},
+	} {
+		if changed, detail := put(tc.over); fmt.Sprint(changed) != tc.want {
+			t.Errorf("%v:\n got %v\nwant %s (%v)", tc.over, changed, tc.want, detail)
+		}
+	}
+	updates := mtTrail(t, srv, "account.update")
+	if got := updates[3]["b_target"]; got != "https://collector.example" {
+		t.Errorf("b_target = %v, want where the traffic goes now", got)
+	}
+	if got := mtTrail(t, srv, "account.create")[0]["b_target"]; got != "https://psp.example" {
+		t.Errorf("on create: b_target = %v", got)
+	}
+	if got := updates[4]["b_target"]; got != "" {
+		t.Errorf("without a target: b_target = %v", got)
+	}
+	put(map[string]any{"name": "Acme\u202e\u009b2J"})
+	if trail := strictTrail(t, srv); !strings.Contains(trail, `"name":"Acme2J"`) {
+		t.Errorf("a name brought its control characters along:\n%q", trail)
+	}
+	for _, secret := range []string{"review-", "/v1", "xk_"} {
+		if strings.Contains(strictTrail(t, srv), secret) {
+			t.Errorf("%q is on the trail:\n%s", secret, strictTrail(t, srv))
+		}
+	}
+}
+
 func TestAdminAccessTableIsBounded(t *testing.T) {
 	s := &Server{adminSeen: map[string]time.Time{"192.0.2.1": time.Now().Add(-time.Second)}}
 	r := httptest.NewRequest("GET", "/api/admin/accounts", nil)
@@ -239,6 +415,9 @@ func TestSafeLogValue(t *testing.T) {
 		{"with\r\ncrlf", "withcrlf"},
 		{"tab\there", "tabhere"},
 		{"nul\x00byte", "nulbyte"},
+		{"a C1 \u009b31mcontrol", "a C1 31mcontrol"},
+		{"reversed \u202egnp.exe\u2066 text\u200f", "reversed gnp.exe text"},
+		{"accents é and 支 stay", "accents é and 支 stay"},
 	} {
 		if got := safeLogValue(tc.in, 64); got != tc.want {
 			t.Errorf("safeLogValue(%q) = %q, want %q", tc.in, got, tc.want)

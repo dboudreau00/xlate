@@ -48,6 +48,9 @@ func (t *Transform) validate() error {
 }
 
 func (t *Transform) apply(v any, dir Direction) (any, error) {
+	if v == nil {
+		return nil, nil // no date is no date in every format
+	}
 	src, dst := t.AFormat, t.BFormat
 	if dir == BtoA {
 		src, dst = dst, src
@@ -56,7 +59,28 @@ func (t *Transform) apply(v any, dir Direction) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return renderDate(tm, dst), nil
+	return renderDate(tm, dst)
+}
+
+// layoutOf is a format as a Go layout, for all but the epochs.
+func layoutOf(format string) string {
+	if l, known := namedLayouts[format]; known {
+		return l
+	}
+	return format
+}
+
+// hasOffset reports whether a layout writes the zone as an offset. The two
+// fragments are in every form Go knows, from Z07 to -07:00:00. A zone written by
+// name (MST) does not count: a name does not say what its offset is.
+func hasOffset(layout string) bool {
+	return strings.Contains(layout, "-07") || strings.Contains(layout, "Z07")
+}
+
+// hasClock reports whether a layout writes a time of day. In a Go layout these
+// digits stand for nothing else: 15 or 3 is the hour, 4 the minute, 5 the second.
+func hasClock(layout string) bool {
+	return strings.ContainsAny(layout, "345")
 }
 
 func parseDate(v any, format string) (time.Time, error) {
@@ -75,29 +99,42 @@ func parseDate(v any, format string) (time.Time, error) {
 	if !ok {
 		return time.Time{}, fmt.Errorf("expected string for layout %q, got %T", format, v)
 	}
-	layout := format
-	if l, known := namedLayouts[format]; known {
-		layout = l
-	}
-	tm, err := time.Parse(layout, s)
+	layout := layoutOf(format)
+	// time.Parse would look a zone's name up in the zone of this host, and the
+	// same message would mean one thing here and another there.
+	tm, err := time.ParseInLocation(layout, s, time.UTC)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("cannot parse %q as %q", s, format)
+	}
+	// Go takes the time beside any other name for UTC, be it EST or GMT+3.
+	if zone, _ := tm.Zone(); !hasOffset(layout) && zone != "UTC" && zone != "GMT" {
+		return time.Time{}, fmt.Errorf("cannot tell the offset of the zone %q in %q; of names, only UTC and GMT are read", zone, s)
 	}
 	return tm, nil
 }
 
-func renderDate(tm time.Time, format string) any {
+func renderDate(tm time.Time, format string) (any, error) {
+	layout := layoutOf(format)
+	epoch := format == epochSec || format == epochMS
+	// Whoever reads a time without an offset has to assume one, and here that is
+	// UTC: parseDate does it too, so what goes out this way comes back as the
+	// same instant. UTC is also the one zone whose name parseDate believes. A
+	// date alone is a calendar day, and stays the sender's.
+	if !epoch && !hasOffset(layout) && (hasClock(layout) || strings.Contains(layout, "MST")) {
+		tm = tm.UTC()
+	}
+	// Milliseconds sent as seconds land in the year 56000. No layout can write
+	// such a year so that it can be read back, and nobody means it.
+	if y := tm.Year(); y < 1 || y > 9999 {
+		return nil, fmt.Errorf("the year %d is not between 1 and 9999; is the unit right (seconds or milliseconds)?", y)
+	}
 	switch format {
 	case epochSec:
-		return json.Number(strconv.FormatInt(tm.Unix(), 10))
+		return json.Number(strconv.FormatInt(tm.Unix(), 10)), nil
 	case epochMS:
-		return json.Number(strconv.FormatInt(tm.UnixMilli(), 10))
+		return json.Number(strconv.FormatInt(tm.UnixMilli(), 10)), nil
 	}
-	layout := format
-	if l, known := namedLayouts[format]; known {
-		layout = l
-	}
-	return tm.Format(layout)
+	return tm.Format(layout), nil
 }
 
 // toInt64 accepts the shapes an epoch can arrive in over JSON.

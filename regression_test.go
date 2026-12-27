@@ -76,7 +76,7 @@ func TestTripwireRecordDeniedCostDoesNotGrowWithFloodSize(t *testing.T) {
 // An expiring lock re-armed by zeroing the whole state, which threw away
 // the cumulative trip count operators escalate on.
 func TestTripwireKeepsCumulativeTripCountAcrossReArm(t *testing.T) {
-	tw := NewTripwire(0, time.Minute, 40*time.Millisecond, "lock")
+	tw := NewTripwire(0, time.Minute, time.Hour, "lock")
 
 	first := tw.RecordDenied("acct", "10.0.0.1")
 	if first == nil || first.Trips != 1 {
@@ -85,7 +85,7 @@ func TestTripwireKeepsCumulativeTripCountAcrossReArm(t *testing.T) {
 	if locked, _ := tw.Gate("acct"); !locked {
 		t.Fatal("expected a lock")
 	}
-	time.Sleep(80 * time.Millisecond)
+	age(tw, "acct", time.Hour)
 	if locked, _ := tw.Gate("acct"); locked { // performs the re-arm
 		t.Fatal("lock should have expired")
 	}
@@ -103,7 +103,7 @@ func TestTripwireKeepsCumulativeTripCountAcrossReArm(t *testing.T) {
 // for the life of the process: one alert per account, ever. A drained
 // window now re-arms so a later campaign alerts again.
 func TestTripwireAlertModeReArmsAfterWindowDrains(t *testing.T) {
-	tw := NewTripwire(0, 40*time.Millisecond, time.Hour, "alert")
+	tw := NewTripwire(0, time.Minute, time.Hour, "alert")
 
 	if tw.RecordDenied("acct", "10.0.0.1") == nil {
 		t.Fatal("expected a first trip")
@@ -111,7 +111,7 @@ func TestTripwireAlertModeReArmsAfterWindowDrains(t *testing.T) {
 	if tw.RecordDenied("acct", "10.0.0.1") != nil {
 		t.Fatal("a second trip must not fire inside the same window")
 	}
-	time.Sleep(80 * time.Millisecond) // window drains
+	age(tw, "acct", time.Minute) // window drains
 
 	second := tw.RecordDenied("acct", "10.0.0.1")
 	if second == nil {
@@ -126,11 +126,11 @@ func TestTripwireAlertModeReArmsAfterWindowDrains(t *testing.T) {
 // the enabled flag, so a bad token still yields 401. The tripped state
 // must persist there — an admin has to intervene.
 func TestTripwireFreezeModeStaysTripped(t *testing.T) {
-	tw := NewTripwire(0, 40*time.Millisecond, time.Hour, "freeze")
+	tw := NewTripwire(0, time.Minute, time.Hour, "freeze")
 	if tw.RecordDenied("acct", "10.0.0.1") == nil {
 		t.Fatal("expected a trip")
 	}
-	time.Sleep(80 * time.Millisecond)
+	age(tw, "acct", time.Minute)
 	if info := tw.RecordDenied("acct", "10.0.0.1"); info != nil {
 		t.Errorf("freeze mode must stay tripped until reset, got a new trip %+v", info)
 	}

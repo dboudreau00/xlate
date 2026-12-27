@@ -604,11 +604,13 @@ func TestQueryCannotOverrideWhatTheTargetFixes(t *testing.T) {
 	ts := newAPI(t)
 	a, b := newMtPartner(t), newMtPartner(t)
 	doc := mtDoc("duo", a, b, mtAllMethods, mtAllMethods)
-	doc["b"].(map[string]any)["target_url"] = b.URL + "/api?key=SECRET"
+	doc["b"].(map[string]any)["target_url"] = b.URL + "/api?key=SECRET&key_id=5"
 	doc["map"] = append(doc["map"].([]map[string]any), map[string]any{"a": "api", "b": "key"})
 	mustCreate(t, ts, doc)
 
-	for _, q := range []string{"key=evil", "KEY=evil", "%6bey=evil", "Key=evil&payment_id=p", "api=evil"} {
+	for _, q := range []string{"key=evil", "KEY=evil", "%6bey=evil", "Key=evil&payment_id=p", "api=evil",
+		// PHP takes each of these for one of the two.
+		"key.id=evil", "key+id=evil", "key%5Bid=evil", "+key=evil", "key%5B%5D=evil", "key%5Bx%5D=evil", "key%00x=evil"} {
 		for _, m := range []string{"GET", "DELETE"} {
 			r := call(t, ts, m, "/t/duo/a2b?"+q, mtAIn, nil)
 			if r.status != 400 || r.json(t)["code"] != "validation_failed" {
@@ -630,20 +632,24 @@ func TestQueryCannotOverrideWhatTheTargetFixes(t *testing.T) {
 	if r := call(t, ts, "GET", "/t/duo/a2b?payment_id=p-1&note=n", mtAIn, nil); r.status != 200 {
 		t.Fatalf("a clean query: %d %s", r.status, r.body)
 	}
-	if got := b.take(t); got.uri != "/api?key=SECRET&note=n&payment_proof=p-1" {
+	if got := b.take(t); got.uri != "/api?key=SECRET&key_id=5&note=n&payment_proof=p-1" {
 		t.Errorf("destination request = %s", got.uri)
 	}
 	// A body method goes to the target exactly as configured.
 	if r := call(t, ts, "PUT", "/t/duo/a2b", mtAIn, `{"payment_id":"p-1"}`); r.status != 200 {
 		t.Fatalf("PUT: %d %s", r.status, r.body)
 	}
-	if got := b.take(t); got.uri != "/api?key=SECRET" {
+	if got := b.take(t); got.uri != "/api?key=SECRET&key_id=5" {
 		t.Errorf("destination request = %s", got.uri)
 	}
 }
 
-func TestDropUnmappedAppliesToQueriesToo(t *testing.T) {
-	ts := newAPI(t)
+// Dropped from a body, a field is missing. Dropped from a query, a filter is
+// gone and the request asks for more: DELETE ?paymentId=p, with the name one
+// letter off, went out as DELETE of everything.
+func TestDropUnmappedRefusesAQueryItWouldWiden(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
 	a, b := newMtPartner(t), newMtPartner(t)
 	open := mtDoc("open", a, b, mtAllMethods, nil)
 	closed := mtDoc("closed", a, b, mtAllMethods, nil)
@@ -657,10 +663,82 @@ func TestDropUnmappedAppliesToQueriesToo(t *testing.T) {
 	if !reflect.DeepEqual(got, url.Values{"payment_proof": {"p"}, "utm_source": {"x"}, "admin": {"true"}}) {
 		t.Errorf("unmapped parameters should pass through by default: %v", got)
 	}
-	call(t, ts, "DELETE", "/t/closed/a2b"+q, mtAIn, nil)
-	got, _ = url.ParseQuery(strings.TrimPrefix(b.take(t).uri, "/?"))
-	if !reflect.DeepEqual(got, url.Values{"payment_proof": {"p"}}) {
-		t.Errorf("drop_unmapped should leave only mapped parameters: %v", got)
+
+	for query, named := range map[string][]string{
+		"?paymentId=secret-1":                  {"query.paymentId"},
+		q:                                      {"query.admin", "query.utm_source"},
+		"?payment_id=p&customer.name=secret-1": {"query.customer.name"},
+		"?payment_id=p&filter%5Bstatus%5D=secret-1":                                                {"query.filter[status]"},
+		"?payment_id=p&created_at=secret-1&x=1":                                                    {"query.x"}, // before the date that is none
+		"?x%0Ay" + strings.Repeat("z", 100) + "=1":                                                 {"query.xy" + strings.Repeat("z", maxLoggedFieldName-2) + "…"},
+		"?a1=&a2=&a3=&a4=&a5=&a6=&a7=&a8=&a9=&b1=&b2=&b3=&b4=&b5=&b6=&b7=&b8=&b9=&c1=&c2=&c3=&c4=": nil,
+	} {
+		for _, m := range []string{"GET", "DELETE"} {
+			r := call(t, ts, m, "/t/closed/a2b"+query, mtAIn, nil)
+			if r.status != 400 || r.json(t)["code"] != "validation_failed" {
+				t.Errorf("%s %s: want 400 validation_failed, got %d %s", m, query, r.status, r.body)
+			}
+			errs := r.fieldErrors(t)
+			for _, name := range named {
+				if errs[name] == "" {
+					t.Errorf("%s %s: %q is not named in %v", m, query, name, errs)
+				}
+			}
+			if named != nil && len(errs) != len(named) || len(errs) > maxLoggedFields {
+				t.Errorf("%s %s: %d parameters named: %v", m, query, len(errs), errs)
+			}
+			if strings.Contains(string(r.body), "secret-1") {
+				t.Errorf("%s %s: a value is in the answer: %s", m, query, r.body)
+			}
+		}
+	}
+	if b.hits() != 0 {
+		t.Errorf("%d refused requests were forwarded", b.hits())
+	}
+	if row := srv.logs.List("closed", 1)[0]; row.Err == "" {
+		t.Error("the activity log does not say why the request was refused")
+	}
+
+	// What the map names goes through, and so does a request without filters.
+	for query, want := range map[string]string{"?payment_id=p&customer.id=c": "/?party.ref=c&payment_proof=p", "": "/"} {
+		if r := call(t, ts, "GET", "/t/closed/a2b"+query, mtAIn, nil); r.status != 200 {
+			t.Errorf("%q: %d %s", query, r.status, r.body)
+		}
+		if got := b.take(t).uri; got != want {
+			t.Errorf("%q arrived as %s, want %s", query, got, want)
+		}
+	}
+	// A body still loses what is not mapped, and nothing else changes for it.
+	call(t, ts, "POST", "/t/closed/a2b", mtAIn, `{"payment_id":"p","admin":true}`)
+	mtSameJSON(t, b.take(t).body, `{"payment_proof":"p"}`)
+}
+
+// A parameter with something in the way of where the map puts it would travel
+// on under the sender's own name, where the destination may not look at it.
+func TestABlockedParameterIsRefused(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	a, b := newMtPartner(t), newMtPartner(t)
+	doc := mtDoc("blocked", a, b, mtAllMethods, nil)
+	doc["map"] = []map[string]any{{"a": "ref", "b": "id"}, {"a": "id", "b": "customer.id"}}
+	mustCreate(t, ts, doc)
+	for _, m := range []string{"GET", "DELETE"} {
+		r := call(t, ts, m, "/t/blocked/a2b?id=A-1&ref=R-9&customer=Bob", mtAIn, nil)
+		if r.status != 422 || r.json(t)["code"] != "transform_failed" || len(r.fieldErrors(t)) != 1 || r.fieldErrors(t)["id"] == "" {
+			t.Errorf("%s: want 422 transform_failed for id, got %d %s", m, r.status, r.body)
+		}
+		if strings.Contains(string(r.body), "customer") {
+			t.Errorf("%s: the answer names a field of the other side: %s", m, r.body)
+		}
+	}
+	if b.hits() != 0 {
+		t.Error("a query was forwarded with a filter in the wrong place")
+	}
+	if recs := mtTrail(t, srv, "ingest.rejected"); len(recs) != 2 || recs[0]["reason"] != "blocked" {
+		t.Errorf("trail: %v", recs)
+	}
+	if r := call(t, ts, "GET", "/t/blocked/a2b?id=A-1&ref=R-9", mtAIn, nil); r.status != 200 || b.take(t).uri != "/?customer.id=A-1&id=R-9" {
+		t.Errorf("without anything in the way: %d %s", r.status, r.body)
 	}
 }
 

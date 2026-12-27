@@ -2,6 +2,8 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -9,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -68,6 +71,10 @@ type Account struct {
 	// RateLimitPerMin caps how many requests each side may send per minute;
 	// zero is no limit. Left out of the document when off.
 	RateLimitPerMin int `json:"rate_limit_per_min,omitempty"`
+	// Frozen says that it was the tripwire that disabled the account, which is
+	// otherwise forgotten with a restart. Enabling the account clears it, and a
+	// client cannot set it.
+	Frozen bool `json:"frozen,omitempty"`
 	// DiscoverUntil time-boxes field discovery. While it is in the
 	// future, the shape of inbound payloads (paths and types, never
 	// values) is recorded so an operator can wire a map from what a
@@ -157,6 +164,9 @@ func (a *Account) timeout() time.Duration {
 	return time.Duration(t) * time.Second
 }
 
+// stateVersion is the only version of the document there has been.
+const stateVersion = 1
+
 // State is the on-disk document. Versioned so future migrations have a
 // hook to key off.
 type State struct {
@@ -170,10 +180,20 @@ type Store struct {
 	mu    sync.RWMutex
 	path  string
 	state State
+
+	// retired is the hash of the inbound token each side had before its present
+	// one, by retiredKey. In memory only, so a restart forgets it.
+	retired map[string][sha256.Size]byte
 }
 
+// OpenStore reads the state file. A document xlate cannot have written is an
+// error: coming up without the accounts, or with one of two that share an id,
+// refuses live traffic or serves it wrongly, and the next save makes it last.
 func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path, state: State{Version: 1}}
+	// A save puts a new file in place of the old one. In place of a link, it
+	// would leave the file the link leads to behind, credentials included.
+	path = followLinks(path)
+	s := &Store{path: path, state: State{Version: stateVersion}, retired: map[string][sha256.Size]byte{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil // first run; file materializes on first write
@@ -185,13 +205,62 @@ func OpenStore(path string) (*Store, error) {
 	if err := json.Unmarshal(b, &s.state); err != nil {
 		return nil, fmt.Errorf("parse state %s: %w", path, err)
 	}
+	if err := s.state.check(); err != nil {
+		return nil, fmt.Errorf("parse state %s: %w; restore a backup, or move the file away to start without accounts", path, err)
+	}
 	return s, nil
+}
+
+// check refuses a document that parsed but is not a state file. An account that
+// breaks a rule is only warned about: the rule may be younger than the account,
+// which has been serving traffic, and it is applied when the account is saved.
+func (st *State) check() error {
+	switch {
+	case st.Accounts == nil:
+		return errors.New("it has no list of accounts")
+	case st.Version > stateVersion:
+		return fmt.Errorf("it has version %d, from a newer xlate; this one knows version %d", st.Version, stateVersion)
+	}
+	seen := map[string]bool{}
+	for i, a := range st.Accounts {
+		if a == nil {
+			return fmt.Errorf("accounts[%d] is null", i)
+		}
+		if seen[a.ID] {
+			return fmt.Errorf("two accounts have the id %q", a.ID)
+		}
+		seen[a.ID] = true
+		c := a.clone()
+		applyDefaults(c)
+		var ve ValidationErrors
+		if errors.As(validateAccount(c), &ve) {
+			log.Printf("WARNING: account %q would not be accepted today and has to be corrected when it is next saved: %v", safeLogValue(a.ID, maxAccountIDLen), ve.FieldNames())
+		}
+	}
+	return nil
+}
+
+// followLinks returns the file that path leads to, whether it is there yet or
+// not. Only the last part of the path matters: a file is replaced inside its
+// directory, however that is reached.
+func followLinks(path string) string {
+	for range 40 { // as many as Linux follows
+		to, err := os.Readlink(path)
+		if err != nil {
+			break // not a link
+		}
+		if !filepath.IsAbs(to) {
+			to = filepath.Join(filepath.Dir(path), to)
+		}
+		path = to
+	}
+	return path
 }
 
 // ownerOnly takes away the access that group and others have to a file xlate
 // keeps. Both files are created 0600, but one put back from a backup has
 // whatever mode the copy had, and nothing else would ever change the trail's.
-// Only regular files: -audit may name a device. Windows has no such bits.
+// Only a regular file is changed, never a device. Windows has no such bits.
 func ownerOnly(path string) {
 	if runtime.GOOS == "windows" {
 		return
@@ -226,7 +295,10 @@ func (s *Store) persistLocked() error {
 		}
 	}
 	tmp := s.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	// One left by a crash, or put there, may be readable by others. Written over
+	// it would keep that mode, and the rename would give it to the state file.
+	_ = os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -322,6 +394,15 @@ func (s *Store) Get(id string) (*Account, bool) {
 	return nil, false
 }
 
+// Has reports whether the account exists, without copying it. A request in
+// flight asks, so that what it notes at its end does not outlive a delete.
+func (s *Store) Has(id string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, a := s.findLocked(id)
+	return a != nil
+}
+
 func (s *Store) findLocked(id string) (int, *Account) {
 	for i, a := range s.state.Accounts {
 		if a.ID == id {
@@ -345,12 +426,14 @@ func (s *Store) Create(input *accountInput) (*Account, error) {
 	if err := validateAccount(in); err != nil {
 		return nil, err
 	}
+	in.Map = withoutBlankRows(in.Map)
 	if _, existing := s.findLocked(in.ID); existing != nil {
 		return nil, fmt.Errorf("%w: %q", errAccountExists, in.ID)
 	}
 	now := time.Now().UTC()
 	in.CreatedAt, in.UpdatedAt = now, now
 	in.DiscoverUntil = nil // opened only through SetDiscoverUntil
+	in.Frozen = false      // set only by SetEnabled
 	prev := s.snapshotLocked()
 	s.state.Accounts = append(s.state.Accounts, in.clone())
 	if err := s.persistOrRollbackLocked(prev); err != nil {
@@ -362,13 +445,17 @@ func (s *Store) Create(input *accountInput) (*Account, error) {
 // Update replaces an existing account. Blank token fields in the
 // incoming document retain the stored value, so a client can never
 // wipe credentials by omission.
-func (s *Store) Update(input *accountInput) (*Account, error) {
+//
+// It also returns the names of the settings that are different now. That is
+// found out here, under the lock, because a copy read before or after may
+// already hold somebody else's change.
+func (s *Store) Update(input *accountInput) (*Account, []string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	i, cur := s.findLocked(input.ID)
 	if cur == nil {
-		return nil, fmt.Errorf("%w: %q", errAccountNotFound, input.ID)
+		return nil, nil, fmt.Errorf("%w: %q", errAccountNotFound, input.ID)
 	}
 	in := input.resolve(cur, false)
 	mergeTokens(&in.A, cur.A)
@@ -377,20 +464,77 @@ func (s *Store) Update(input *accountInput) (*Account, error) {
 	keepMethods(&in.B, cur.B)
 	applyDefaults(in)
 	if err := validateAccount(in); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	in.Map = withoutBlankRows(in.Map)
 	in.CreatedAt = cur.CreatedAt
 	in.UpdatedAt = time.Now().UTC()
 	// The discovery window belongs to its own route, which audits it. A client
 	// that saves the document it loaded earlier would otherwise close a window
 	// opened since, or reopen one that was closed, with nothing on the trail.
 	in.DiscoverUntil = cur.DiscoverUntil
+	in.Frozen = cur.Frozen && !in.Enabled
 	prev := s.snapshotLocked()
 	s.state.Accounts[i] = in.clone()
 	if err := s.persistOrRollbackLocked(prev); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return in.clone(), nil
+	s.retireLocked(cur, in)
+	return in.clone(), changedSettings(cur, in), nil
+}
+
+// changedSettings names what differs between two versions of an account, for the
+// audit trail. Names only: some of the values are credentials.
+func changedSettings(was, now *Account) []string {
+	out := []string{}
+	note := func(name string, same bool) {
+		if !same {
+			out = append(out, name)
+		}
+	}
+	note("name", was.Name == now.Name)
+	note("enabled", was.Enabled == now.Enabled)
+	for _, side := range []struct {
+		name     string
+		was, now Endpoint
+	}{{"a", was.A, now.A}, {"b", was.B, now.B}} {
+		note(side.name+".label", side.was.Label == side.now.Label)
+		note(side.name+".target_url", side.was.TargetURL == side.now.TargetURL)
+		note(side.name+".inbound_token", side.was.InboundToken == side.now.InboundToken)
+		note(side.name+".outbound_token", side.was.OutboundToken == side.now.OutboundToken)
+		note(side.name+".inbound_methods", slices.Equal(side.was.methodList(), side.now.methodList()))
+	}
+	note("map", slices.EqualFunc(was.Map, now.Map, func(x, y FieldPair) bool { return reflect.DeepEqual(x, y) }))
+	note("drop_unmapped", was.DropUnmapped == now.DropUnmapped)
+	note("strict_transforms", was.StrictTransforms == now.StrictTransforms)
+	note("rate_limit_per_min", was.RateLimitPerMin == now.RateLimitPerMin)
+	note("timeout_sec", was.timeout() == now.timeout())
+	return out
+}
+
+func retiredKey(id, side string) string { return id + "/" + side }
+
+// retireLocked remembers the inbound tokens an account has just lost.
+func (s *Store) retireLocked(was, now *Account) {
+	for _, t := range []struct{ side, was, now string }{
+		{"a", was.A.InboundToken, now.A.InboundToken},
+		{"b", was.B.InboundToken, now.B.InboundToken},
+	} {
+		if t.was != "" && t.was != t.now {
+			s.retired[retiredKey(now.ID, t.side)] = sha256.Sum256([]byte(t.was))
+		}
+	}
+}
+
+// Retired reports whether tok is the inbound token this side had until it was
+// last replaced. Whoever still sends that has not been told yet or has not
+// changed over: it is no guess, and it opens nothing.
+func (s *Store) Retired(id, side, tok string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	was, ok := s.retired[retiredKey(id, side)]
+	got := sha256.Sum256([]byte(tok))
+	return ok && subtle.ConstantTimeCompare(was[:], got[:]) == 1
 }
 
 func (s *Store) Delete(id string) error {
@@ -402,7 +546,12 @@ func (s *Store) Delete(id string) error {
 	}
 	prev := s.snapshotLocked()
 	s.state.Accounts = append(s.state.Accounts[:i], s.state.Accounts[i+1:]...)
-	return s.persistOrRollbackLocked(prev)
+	if err := s.persistOrRollbackLocked(prev); err != nil {
+		return err
+	}
+	delete(s.retired, retiredKey(id, "a"))
+	delete(s.retired, retiredKey(id, "b"))
+	return nil
 }
 
 // Rotate replaces one token (side "a"|"b", kind "inbound"|"outbound")
@@ -438,11 +587,13 @@ func (s *Store) Rotate(id, side, kind string) (string, error) {
 		*cur = *before
 		return "", err
 	}
+	s.retireLocked(before, cur)
 	return tok, nil
 }
 
-// SetEnabled persists only the enabled flag of the stored account. The
-// tripwire freeze uses it instead of Update because the account it holds
+// SetEnabled persists only the enabled flag of the stored account, and that it
+// was not an admin who set it. The tripwire freeze uses it instead of Update
+// because the account it holds
 // was loaded when the request began: writing that copy back would undo any
 // rotation or edit an admin made since, and restore a token that was just
 // retired.
@@ -457,7 +608,7 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 		return nil
 	}
 	before := cur.clone()
-	cur.Enabled = enabled
+	cur.Enabled, cur.Frozen = enabled, !enabled
 	cur.UpdatedAt = time.Now().UTC()
 	// In place, like Rotate: the slice snapshot would not undo it.
 	if err := s.persistLocked(); err != nil {
@@ -541,13 +692,9 @@ func applyDefaults(a *Account) {
 	if a.TimeoutSec == 0 {
 		a.TimeoutSec = defaultTimeoutSec
 	}
-	// Drop rows that are blank on both sides (empty grid rows in the UI).
-	kept := a.Map[:0]
+	rows := make([]FieldPair, 0, len(a.Map))
 	for _, p := range a.Map {
 		p.A, p.B = strings.TrimSpace(p.A), strings.TrimSpace(p.B)
-		if p.A == "" && p.B == "" {
-			continue
-		}
 		// Transform formats are matched by exact string at runtime (named
 		// layouts, epoch keywords) while validation checks the trimmed
 		// value — so the stored value must BE the trimmed value, or
@@ -560,16 +707,23 @@ func applyDefaults(a *Account) {
 			t.BFormat = strings.TrimSpace(t.BFormat)
 			p.Transform = &t
 		}
-		kept = append(kept, p)
+		rows = append(rows, p)
 	}
-	a.Map = kept
-	if a.Map == nil {
-		// A list field must serialise as [], never null: an account with
-		// no pairs is a normal state (you create one before you know the
-		// partner's vocabulary) and every client would have to special-case
-		// it otherwise.
-		a.Map = []FieldPair{}
-	}
+	// Never nil, because a list field must serialise as [], not null: an account
+	// with no pairs is a normal state (you create one before you know the
+	// partner's vocabulary) and every client would have to special-case it
+	// otherwise.
+	a.Map = rows
+}
+
+// blank reports a row with nothing on either side, as the console's grid sends
+// for a pair that was added and not filled in.
+func (p FieldPair) blank() bool { return p.A == "" && p.B == "" }
+
+// withoutBlankRows is what is kept of a map. It comes after validation, which
+// names a bad row by its place in the document the caller sent.
+func withoutBlankRows(rows []FieldPair) []FieldPair {
+	return slices.DeleteFunc(slices.Clone(rows), FieldPair.blank)
 }
 
 // validateAccount reports every structural problem with a normalised

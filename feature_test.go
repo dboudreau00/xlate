@@ -5,8 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +107,126 @@ func TestTransformValidation(t *testing.T) {
 	}
 }
 
+// A time written without an offset means UTC here, so UTC is what has to be
+// written. The sender's clock was copied and its offset dropped: 23:30 in New
+// York went out as 23:30 UTC, five hours early, and came back like that.
+func TestDatesKeepTheirInstant(t *testing.T) {
+	const sent = "2026-08-06T23:30:00-05:00"
+	instant, err := time.Parse(time.RFC3339, sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for format, want := range map[string]string{
+		"datetime":                    "2026-08-07 04:30:00",
+		"2006-01-02T15:04:05.000Z":    "2026-08-07T04:30:00.000Z",
+		"rfc1123":                     "Fri, 07 Aug 2026 04:30:00 UTC",
+		"02/01/2006 15:04":            "07/08/2026 04:30",
+		"Jan 2, 2006 at 3:04pm (MST)": "Aug 7, 2026 at 4:30am (UTC)",
+		"2006-01-02 03:04 PM":         "2026-08-07 04:30 AM",
+		// These say what the offset is, so the sender's clock can stay.
+		"rfc3339":                "2026-08-06T23:30:00-05:00",
+		"2006-01-02 15:04 -0700": "2026-08-06 23:30 -0500",
+		"20060102T150405Z0700":   "20260806T233000-0500",
+		"unix":                   fmt.Sprint(instant.Unix()),
+		"unix_ms":                fmt.Sprint(instant.UnixMilli()),
+	} {
+		tr := &Transform{Kind: "date", AFormat: "rfc3339", BFormat: format}
+		out, err := tr.apply(sent, AtoB)
+		if err != nil || fmt.Sprint(out) != want {
+			t.Errorf("%s: got %v (%v), want %s", format, out, err, want)
+			continue
+		}
+		back, err := tr.apply(out, BtoA)
+		if err != nil {
+			t.Errorf("%s: %v cannot be read back: %v", format, out, err)
+		} else if got, err := time.Parse(time.RFC3339, back.(string)); err != nil || !got.Equal(instant) {
+			t.Errorf("%s: %s came back as %v", format, sent, back)
+		}
+	}
+	// A date alone is a day in the sender's calendar, not a moment.
+	tr := &Transform{Kind: "date", AFormat: "rfc3339", BFormat: "date"}
+	if out, err := tr.apply(sent, AtoB); err != nil || out != "2026-08-06" {
+		t.Errorf("date: got %v (%v), want the sender's day", out, err)
+	}
+	// With a zone's name beside it, it is UTC's: no other name says anything.
+	tr.BFormat = "2006-01-02 MST"
+	if out, err := tr.apply(sent, AtoB); err != nil || out != "2026-08-07 UTC" {
+		t.Errorf("date and zone: got %v (%v)", out, err)
+	}
+}
+
+// EST is an hour of the day only to those who know which EST. Go reads a name
+// it does not know as UTC, or as whatever the zone of this host calls so.
+func TestAZoneNameThatSaysNothingFails(t *testing.T) {
+	tr := &Transform{Kind: "date", AFormat: "rfc1123", BFormat: "rfc3339"}
+	for zone, want := range map[string]any{
+		"UTC": "2026-08-06T23:30:00Z", "GMT": "2026-08-06T23:30:00Z",
+		"EST": nil, "CET": nil, "IST": nil, "+03": nil, "GMT+3": nil, "UT": nil,
+	} {
+		out, err := tr.apply("Thu, 06 Aug 2026 23:30:00 "+zone, AtoB)
+		if out != want || (want == nil) != (err != nil) {
+			t.Errorf("%s: got %v (%v), want %v", zone, out, err, want)
+		}
+	}
+	// With the offset beside it the name is only a name.
+	tr.AFormat = "2006-01-02 15:04 -0700 MST"
+	if out, err := tr.apply("2026-08-06 23:30 -0500 EST", AtoB); err != nil || out != "2026-08-07T04:30:00Z" && out != "2026-08-06T23:30:00-05:00" {
+		t.Errorf("offset and name: got %v (%v)", out, err)
+	}
+}
+
+// The same message has to mean the same thing wherever xlate runs.
+func TestDatesDoNotDependOnTheHost(t *testing.T) {
+	was := time.Local
+	t.Cleanup(func() { time.Local = was })
+	convert := func() (out []string) {
+		for _, c := range [][3]string{
+			{"rfc1123", "unix", "Thu, 06 Aug 2026 23:30:00 EST"},
+			{"rfc1123", "unix", "Thu, 06 Aug 2026 23:30:00 GMT"},
+			{"rfc3339", "2006-01-02 15:04 -0700 MST", "2026-08-06T23:30:00-05:00"},
+			{"datetime", "rfc3339", "2026-08-06 23:30:00"},
+			{"date", "unix", "2026-08-06"},
+			{"unix", "rfc1123", "1786077000"},
+		} {
+			v, err := (&Transform{Kind: "date", AFormat: c[0], BFormat: c[1]}).apply(c[2], AtoB)
+			out = append(out, fmt.Sprint(c, " -> ", v, " ", err != nil))
+		}
+		return out
+	}
+	time.Local = time.UTC
+	want := convert()
+	for _, host := range []*time.Location{time.FixedZone("EST", -5*3600), time.FixedZone("GMT", 3600)} {
+		time.Local = host
+		if got := convert(); !slices.Equal(got, want) {
+			t.Errorf("on a host in %s:\n got %q\nwant %q", host, got, want)
+		}
+	}
+}
+
+// Milliseconds where the map says seconds are the usual way to get there.
+func TestAYearNobodyMeansFails(t *testing.T) {
+	for _, c := range []struct {
+		from, to string
+		in       any
+		ok       bool
+	}{
+		{"unix", "rfc3339", json.Number("1709283600000"), false},
+		{"unix", "unix_ms", json.Number("9223372036854775807"), false},
+		{"unix_ms", "unix", json.Number("-9223372036854775808"), false},
+		{"unix", "date", json.Number("253402300800"), false},
+		{"unix", "date", json.Number("253402300799"), true},
+		{"unix", "date", json.Number("-62135596800"), true},
+		{"unix", "date", json.Number("-62135596801"), false},
+		{"date", "unix", "0000-02-01", false},
+		{"rfc3339", "datetime", "0001-01-01T00:00:00+05:00", false},
+	} {
+		out, err := (&Transform{Kind: "date", AFormat: c.from, BFormat: c.to}).apply(c.in, AtoB)
+		if (err == nil) != c.ok {
+			t.Errorf("%s %v -> %s: got %v (%v)", c.from, c.in, c.to, out, err)
+		}
+	}
+}
+
 // --- audit trail --------------------------------------------------------
 
 func TestAuditChainAndTamperDetection(t *testing.T) {
@@ -181,8 +306,22 @@ func TestAuditChainWithStructuredDetail(t *testing.T) {
 
 // --- tripwire -----------------------------------------------------------
 
+// age makes everything the tripwire knows about an account d older, which is
+// what waiting for d would do, whatever else the machine is busy with.
+func age(tw *Tripwire, account string, d time.Duration) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	st := tw.m[account]
+	for i := range st.times {
+		st.times[i] = st.times[i].Add(-d)
+	}
+	if !st.lockedUntil.IsZero() {
+		st.lockedUntil = st.lockedUntil.Add(-d)
+	}
+}
+
 func TestTripwireTripLockRearmReset(t *testing.T) {
-	tw := NewTripwire(5, time.Minute, 30*time.Millisecond, "lock")
+	tw := NewTripwire(5, time.Minute, time.Hour, "lock")
 
 	// Attempts 1..5 stay quiet; the 6th trips, exactly once.
 	for i := 0; i < 5; i++ {
@@ -212,7 +351,7 @@ func TestTripwireTripLockRearmReset(t *testing.T) {
 		t.Fatal("unrelated account locked")
 	}
 	// Lock expiry re-arms.
-	time.Sleep(40 * time.Millisecond)
+	age(tw, "acme", time.Hour)
 	if locked, _ := tw.Gate("acme"); locked {
 		t.Fatal("gate still locked after expiry")
 	}
@@ -228,10 +367,10 @@ func TestTripwireTripLockRearmReset(t *testing.T) {
 }
 
 func TestTripwireWindowSlides(t *testing.T) {
-	tw := NewTripwire(2, 30*time.Millisecond, time.Minute, "alert")
+	tw := NewTripwire(2, time.Minute, time.Minute, "alert")
 	tw.RecordDenied("a", "1.1.1.1")
 	tw.RecordDenied("a", "1.1.1.1")
-	time.Sleep(40 * time.Millisecond) // both age out of the window
+	age(tw, "a", time.Minute) // both leave the window
 	if info := tw.RecordDenied("a", "1.1.1.1"); info != nil {
 		t.Fatal("stale attempts counted toward threshold")
 	}
@@ -239,13 +378,29 @@ func TestTripwireWindowSlides(t *testing.T) {
 
 // --- alert signing -------------------------------------------------------
 
+// What a receiver computes from the body it got and the secret it shares has to
+// be what the header says. DEPLOYMENT.md has the same few lines in Python.
 func TestAlertSignature(t *testing.T) {
-	body := []byte(`{"event":"tripwire"}`)
-	mac := hmac.New(sha256.New, []byte("s3cret"))
-	mac.Write(body)
-	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	// The header format is a contract for receivers; pin it.
-	if !strings.HasPrefix(want, "sha256=") || len(want) != 7+64 {
-		t.Fatalf("signature format drifted: %s", want)
+	type alert struct{ sig, body string }
+	got := make(chan alert, 1)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- alert{r.Header.Get("X-Xlate-Signature"), string(b)}
+	}))
+	defer hook.Close()
+	for secret, signed := range map[string]bool{"review-shared-secret": true, "": false} {
+		if err := NewAlerter(hook.URL, secret, nil).post([]byte(`{"event":"tripwire"}`)); err != nil {
+			t.Fatal(err)
+		}
+		a := <-got
+		want := ""
+		if signed {
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write([]byte(a.body))
+			want = "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		}
+		if a.sig != want || a.body != `{"event":"tripwire"}` {
+			t.Errorf("secret %q: signature %q over %s, want %q", secret, a.sig, a.body, want)
+		}
 	}
 }

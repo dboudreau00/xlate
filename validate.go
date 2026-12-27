@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -128,11 +129,13 @@ func (v ValidationErrors) FieldNames() []string {
 // safeLogValue makes a client-supplied string safe to place in a log
 // line or an audit record. Control characters are dropped — a raw
 // newline in a field name or a URL path (%0A survives decoding) would
-// otherwise forge a second log line — and the result is length-bounded.
+// otherwise forge a second log line, and U+009B starts an escape sequence in
+// some terminals — and so are the marks that reverse the order text is shown
+// in. The result is length-bounded.
 func safeLogValue(s string, max int) string {
 	var b strings.Builder
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.In(r, unicode.Cc, unicode.Bidi_Control) {
 			continue
 		}
 		if b.Len() >= max {
@@ -210,7 +213,7 @@ func validateDotPath(p string) error {
 	switch {
 	case p == "":
 		return errors.New("must not be empty")
-	case len(p) > maxPathLen:
+	case utf8.RuneCountInString(p) > maxPathLen:
 		return fmt.Errorf("must be at most %d characters", maxPathLen)
 	case !printableText(p):
 		return errors.New("must not contain control characters")
@@ -377,7 +380,9 @@ func (ap *arrayPairing) add(i int, p FieldPair, ve *ValidationErrors) {
 // It must NOT be the reference time itself: formatting the reference
 // time with a reference layout returns the layout unchanged, so that
 // comparison would reject every valid layout.
-var probeMoment = time.Date(2021, 3, 14, 9, 26, 53, 589000000, time.UTC)
+//
+// It is in the evening, so that a 12-hour clock without AM or PM shows.
+var probeMoment = time.Date(2021, 3, 14, 21, 26, 53, 589000000, time.UTC)
 
 // validateDateFormat accepts a named format, an epoch keyword, or a Go
 // reference layout that genuinely round-trips.
@@ -391,7 +396,7 @@ func validateDateFormat(f string) error {
 	switch {
 	case f == "":
 		return errors.New("must not be empty")
-	case len(f) > maxFormatLen:
+	case utf8.RuneCountInString(f) > maxFormatLen:
 		return fmt.Errorf("must be at most %d characters", maxFormatLen)
 	case !printableText(f):
 		return errors.New("must not contain control characters")
@@ -427,6 +432,10 @@ func validateDateFormat(f string) error {
 		return fmt.Errorf("layout %q does not carry a full calendar date: %q reads back as %s, "+
 			"so converting through it would lose or invent date information",
 			f, rendered, parsed.Format("2006-01-02"))
+	}
+	if parsed.Hour() == probeMoment.Hour()-12 {
+		return fmt.Errorf("layout %q has a 12-hour clock and no AM or PM, so an evening reads back as a morning; "+
+			"write the hour as 15, or add PM", f)
 	}
 	return nil
 }
@@ -469,7 +478,7 @@ func validateTransform(t *Transform, field string, ve *ValidationErrors) {
 // Endpoint + account validation
 
 func validateEndpoint(side string, ep Endpoint, ve *ValidationErrors) {
-	if len(ep.Label) > maxLabelLen {
+	if utf8.RuneCountInString(ep.Label) > maxLabelLen {
 		ve.add(side+".label", "must be at most %d characters", maxLabelLen)
 	}
 	if !printableText(ep.Label) {
@@ -543,7 +552,7 @@ func validateAccountDoc(a *Account) ValidationErrors {
 	if !accountIDRe.MatchString(a.ID) {
 		ve.add("id", "must match ^[a-z0-9][a-z0-9_-]{0,62}$")
 	}
-	if len(a.Name) > maxNameLen {
+	if utf8.RuneCountInString(a.Name) > maxNameLen {
 		ve.add("name", "must be at most %d characters", maxNameLen)
 	}
 	if !printableText(a.Name) {
@@ -567,7 +576,7 @@ func validateAccountDoc(a *Account) ValidationErrors {
 	validateEndpoint("a", a.A, &ve)
 	validateEndpoint("b", a.B, &ve)
 
-	if len(a.Map) > maxMapPairs {
+	if len(withoutBlankRows(a.Map)) > maxMapPairs {
 		ve.add("map", "must contain at most %d pairs", maxMapPairs)
 		return ve
 	}
@@ -575,6 +584,9 @@ func validateAccountDoc(a *Account) ValidationErrors {
 	seen := map[string]map[string]int{"a": {}, "b": {}}
 	arrays := newArrayPairing()
 	for i, p := range a.Map {
+		if p.blank() {
+			continue
+		}
 		row := fmt.Sprintf("map[%d]", i)
 		before := len(ve)
 		for _, s := range []struct {
@@ -756,4 +768,6 @@ func validateCorrelationHeaders(r *http.Request) error {
 	return nil
 }
 
-var correlationHeaders = []string{"Idempotency-Key", "X-Request-Id"}
+const idempotencyKey = "Idempotency-Key"
+
+var correlationHeaders = []string{idempotencyKey, "X-Request-Id"}

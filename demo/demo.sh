@@ -115,7 +115,7 @@ echo
 echo "  Try:"
 echo "    Dashboard  totals, per-minute chart, per-account rollup"
 echo "    contoso    open it -> field discovery learned its vocabulary"
-echo "    northwind  refused attempts, tripwire counter"
+echo "    northwind  refused attempts, a tripwire that fired"
 echo "    Activity   one row per request, metadata only"
 echo
 echo "  Verify the audit chain:"

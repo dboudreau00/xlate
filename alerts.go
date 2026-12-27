@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -34,7 +35,8 @@ import (
 //     the lock expires, then the counter re-arms. In-memory: a
 //     restart clears it (documented).
 //   - freeze account.Enabled is persisted false; 403 until an admin
-//     re-enables and resets. Survives restart.
+//     re-enables it, which also re-arms. Survives restart. If the flag cannot
+//     be saved the account is locked instead, as in mode lock.
 //   - alert  notify only, no blocking.
 type Tripwire struct {
 	Threshold int
@@ -61,6 +63,8 @@ type Tripwire struct {
 const (
 	maxTrackedIPs    = 1024
 	maxTripThreshold = 10000
+
+	defaultTripLock = 15 * time.Minute
 )
 
 // sampleCap is the most timestamps worth keeping for one account.
@@ -133,7 +137,8 @@ func (t *Tripwire) RecordDenied(account, ip string) *TripInfo {
 	// campaign alerts again. Without this an account alerts once per
 	// process lifetime and every subsequent attack is silent. "freeze"
 	// stays tripped on purpose: the account is disabled until an admin
-	// intervenes, and "lock" re-arms in Gate when the lock expires.
+	// enables it again (see Rearm), and "lock" re-arms in Gate when the lock
+	// expires.
 	if st.tripped && t.Mode == "alert" && len(st.times) == 0 && st.lockedUntil.IsZero() {
 		st.tripped = false
 		st.ips = map[string]int{}
@@ -156,7 +161,7 @@ func (t *Tripwire) RecordDenied(account, ip string) *TripInfo {
 	st.tripped = true
 	st.trips++
 	if t.Mode == "lock" {
-		st.lockedUntil = now.Add(t.LockFor)
+		st.lockedUntil = now.Add(t.lockFor())
 	}
 	return &TripInfo{
 		Account: account,
@@ -183,12 +188,49 @@ func (t *Tripwire) Gate(account string) (locked bool, remaining time.Duration) {
 	if rem := time.Until(st.lockedUntil); rem > 0 {
 		return true, rem
 	}
-	// Lock expired: re-arm the counter but carry the cumulative trip
-	// count forward. It is the escalation signal — an account on its
-	// fifth trip is a different conversation from one on its first —
-	// and zeroing it made every alert read as "trip_number: 1".
-	*st = twState{ips: map[string]int{}, trips: st.trips}
+	st.rearm()
 	return false, 0
+}
+
+// rearm starts the count again but carries the cumulative trip count
+// forward. It is the escalation signal — an account on its fifth trip is a
+// different conversation from one on its first — and zeroing it made every
+// alert read as "trip_number: 1".
+func (st *twState) rearm() {
+	*st = twState{ips: map[string]int{}, trips: st.trips}
+}
+
+// Rearm watches an account again that an admin has just enabled. A freeze
+// leaves the tripwire tripped, and tripped it neither counts nor alerts.
+func (t *Tripwire) Rearm(account string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if st := t.m[account]; st != nil {
+		st.rearm()
+	}
+}
+
+// Lock closes an account in memory for the time of a lock, for a freeze that
+// could not be saved. When it ends the tripwire is armed again, so the next
+// trip tries the freeze once more.
+func (t *Tripwire) Lock(account string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if st := t.m[account]; st != nil {
+		st.lockedUntil = time.Now().Add(t.lockFor())
+	}
+}
+
+// lockFor is LockFor, or the default where -trip-lock has none that would lock:
+// it is only checked at start for the mode that is named after it.
+func (t *Tripwire) lockFor() time.Duration {
+	if t.LockFor <= 0 {
+		return defaultTripLock
+	}
+	return t.LockFor
 }
 
 // Reset clears counter, lock, and tripped flag (admin action).
@@ -255,6 +297,7 @@ type Alerter struct {
 	Secret string
 	client *http.Client
 	audit  *AuditLog
+	busy   sync.WaitGroup // deliveries not finished
 }
 
 func NewAlerter(url, secret string, audit *AuditLog) *Alerter {
@@ -274,13 +317,17 @@ func NewAlerter(url, secret string, audit *AuditLog) *Alerter {
 	}}
 }
 
+// alertPause is how long a failed delivery waits before its one retry. A test
+// shortens it.
+var alertPause = 2 * time.Second
+
 // Send dispatches asynchronously with one retry. Alert delivery must
 // never block or fail the data plane; outcomes land in the audit trail.
 func (a *Alerter) Send(payload map[string]any) {
 	if a == nil {
 		return
 	}
-	go func() {
+	a.busy.Go(func() {
 		// A panic in a goroutine takes the whole process with it — the
 		// handler's recover only covers the request goroutine. Alert
 		// delivery must never be able to kill the gateway.
@@ -293,63 +340,88 @@ func (a *Alerter) Send(payload map[string]any) {
 		if err != nil {
 			return
 		}
-		var lastErr error
-		for attempt := 1; attempt <= 2; attempt++ {
-			if err := a.post(body); err != nil {
-				lastErr = err
-				time.Sleep(2 * time.Second)
-				continue
+		record := func(event string, detail map[string]any) {
+			detail["url"], detail["event"] = redactURL(a.URL), payload["event"]
+			if err := a.audit.Emit("system", event, detail); err != nil {
+				log.Printf("AUDIT WRITE FAILED (%s): %v", event, err)
 			}
-			a.audit.Emit("system", "alert.sent", map[string]any{"url": redactURL(a.URL), "event": payload["event"], "attempt": attempt})
+		}
+		attempt := 1
+		if err = a.post(body); err != nil {
+			time.Sleep(alertPause)
+			attempt++
+			err = a.post(body)
+		}
+		if err == nil {
+			record("alert.sent", map[string]any{"attempt": attempt})
 			return
 		}
-		log.Printf("alert delivery failed: %s: %s", redactURL(a.URL), redactErr(lastErr, a.URL))
-		a.audit.Emit("system", "alert.failed", map[string]any{"url": redactURL(a.URL), "event": payload["event"], "err": redactErr(lastErr, a.URL)})
-	}()
+		why := redactErr(err, a.URL)
+		log.Printf("alert delivery failed: %s: %s", redactURL(a.URL), why)
+		record("alert.failed", map[string]any{"err": why})
+	})
 }
 
-// redactURL reduces a webhook URL to scheme://host for logs and the
+// Wait lets deliveries finish before the process ends, for at most limit, and
+// reports whether they did. What becomes of an alert belongs on the trail, and
+// an attack is a time when people restart things.
+func (a *Alerter) Wait(limit time.Duration) bool {
+	if a == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		a.busy.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
+// redactURL reduces a webhook or target URL to scheme://host for logs and the
 // audit trail. Webhook URLs routinely carry the credential in the path
 // or query (Slack, Discord, generic token-in-query receivers), and the
 // trail's own rule is that credentials never appear in it.
 func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return "(unparseable webhook url)"
+		return "(unparseable url)"
 	}
 	return u.Scheme + "://" + u.Host
 }
 
-// redactErr strips the full webhook URL out of an error's text —
-// net/http errors embed the request URL verbatim.
+// redactErr makes the error of an outbound request fit for a log: it keeps
+// which host was called and what went wrong, and nothing either side sent.
+//
+// net/http puts the request's URL into the error, re-serialised and quoted, so
+// that it can differ from the configured one in more than the query a GET adds.
+// That part is therefore written anew, not searched for.
 func redactErr(err error, rawURL string) string {
 	if err == nil {
 		return ""
 	}
-	return strings.ReplaceAll(err.Error(), rawURL, redactURL(rawURL))
-}
-
-// redactTargetErr is redactErr for a forwarded request. net/http builds
-// the error from the request's re-serialised URL, which can differ from
-// the configured string, so that form is redacted as well.
-//
-// The longer of the two goes first. A request that carries a query is the
-// configured URL plus that query, so replacing the configured one first
-// leaves the query, which is partner data, in the text.
-func redactTargetErr(err error, rawURL string) string {
-	if err == nil {
-		return ""
-	}
-	urls := []string{rawURL}
+	s := err.Error()
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		urls = append(urls, ue.URL)
+		s = fmt.Sprintf("%s %q: %v", ue.Op, redactURL(ue.URL), ue.Err)
 	}
-	sort.SliceStable(urls, func(i, j int) bool { return len(urls[i]) > len(urls[j]) })
-	s := err.Error()
-	for _, u := range urls {
-		if u != "" {
-			s = strings.ReplaceAll(s, u, redactURL(u))
+	if rawURL != "" {
+		s = strings.ReplaceAll(s, rawURL, redactURL(rawURL))
+	}
+	// After the URL, net/http quotes what the other side sent if that was not
+	// good HTTP: a status line, a header, a Location. That can be payload. What
+	// it says in its own words about names, connections and certificates is not
+	// quoted, and stays.
+	if head, tail, ok := strings.Cut(s, `": `); ok {
+		if why, _, quotes := strings.Cut(tail, `"`); quotes {
+			s = head + `": ` + strings.TrimRight(why, " [(") + " …"
 		}
 	}
 	return s

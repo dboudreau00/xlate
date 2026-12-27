@@ -21,8 +21,9 @@ func blockWrites(t *testing.T, s *Store) {
 	if err := os.RemoveAll(tmp); err != nil {
 		t.Fatal(err)
 	}
-	// A directory at the temp path makes OpenFile fail on every platform.
-	if err := os.MkdirAll(tmp, 0o700); err != nil {
+	// A directory at the temp path makes OpenFile fail on every platform. It
+	// has something in it, because a save removes what it can remove there.
+	if err := os.MkdirAll(filepath.Join(tmp, "in-the-way"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
@@ -63,7 +64,7 @@ func TestPersistFailureRollsBackUpdate(t *testing.T) {
 	upd := created.clone()
 	upd.Name = "rewritten"
 	upd.Enabled = false
-	if _, err := s.Update(asInput(*upd)); err == nil {
+	if _, _, err := s.Update(asInput(*upd)); err == nil {
 		t.Fatal("update should have failed")
 	}
 	got, ok := s.Get("acct")
@@ -266,6 +267,157 @@ func TestLooseFileModesAreTightenedOnOpen(t *testing.T) {
 	}
 }
 
+// symlink makes one, or skips where the system does not let it.
+func symlink(t *testing.T, to, at string) {
+	t.Helper()
+	if err := os.Symlink(to, at); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+}
+
+// A save puts a new file in place of the old one. In place of a link to it, that
+// left the file the link leads to as it was, credentials included, and whoever
+// backs that file up went on backing up yesterday's.
+func TestASaveKeepsALinkedStateFile(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link, real := filepath.Join(dir, "state.json"), filepath.Join(data, "real.json")
+	symlink(t, filepath.Join("data", "middle.json"), link)
+	symlink(t, real, filepath.Join(data, "middle.json"))
+	for i, id := range []string{"before-there-is-a-file", "after"} {
+		s, err := OpenStore(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Create(asInput(Account{ID: id})); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("%s: the save replaced the link: %v %v", id, fi, err)
+		}
+		if again, err := OpenStore(real); err != nil || again.Count() != i+1 {
+			t.Errorf("%s: the file behind the link has not got the change: %v", id, err)
+		}
+	}
+	// One that leads back to itself ends.
+	loop := filepath.Join(dir, "loop.json")
+	symlink(t, "loop.json", loop)
+	if _, err := OpenStore(loop); err == nil {
+		t.Error("a link to itself was opened")
+	}
+}
+
+// A temp file left by a crash can have any mode, and a save written over it gave
+// that mode to the state file.
+func TestASaveDoesNotTakeOverAStaleTempFile(t *testing.T) {
+	s := newStore(t)
+	if err := os.WriteFile(s.path+".tmp", []byte("left behind"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(asInput(Account{ID: "x"})); err != nil {
+		t.Fatalf("a stale temp file stops every save: %v", err)
+	}
+	fi, err := os.Stat(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Errorf("the state file is now %04o", fi.Mode().Perm())
+	}
+}
+
+// Documents that parse and that xlate cannot have written. Each used to be
+// taken: as no accounts at all, as an account that panics, or as two accounts
+// under one id of which a delete removed the first and let the second in.
+func TestOpenStoreRefusesWhatIsNoStateFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	for doc, want := range map[string]string{
+		`null`:                        "no list of accounts",
+		`{}`:                          "no list of accounts",
+		`{"version":1}`:               "no list of accounts",
+		`{"id":"acme","name":"one"}`:  "no list of accounts",
+		`[]`:                          "cannot unmarshal",
+		`{"version":2,"accounts":[]}`: "version 2",
+		`{"version":1,"accounts":[{"id":"a"},null]}`:                  "accounts[1] is null",
+		`{"version":1,"accounts":[{"id":"a"},{"id":"b"},{"id":"a"}]}`: `id "a"`,
+	} {
+		if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenStore(p); err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "parse state "+p) {
+			t.Errorf("%s: want it refused for %q, got %v", doc, want, err)
+		}
+		if b, _ := os.ReadFile(p); string(b) != doc {
+			t.Errorf("%s: the refused file was changed", doc)
+		}
+	}
+}
+
+// What versions 0.4.0 to 0.5.2 write.
+func TestFilesOfEarlierVersionsLoad(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	for name, tc := range map[string]struct {
+		doc string
+		n   int
+	}{
+		"the last account deleted": {"{\n  \"version\": 1,\n  \"accounts\": []\n}", 0},
+		"0.4": {`{"version":1,"accounts":[{"id":"acme","name":"Acme","enabled":true,` +
+			`"a":{"label":"A","target_url":"","inbound_token":"review-inbound-a-0001","outbound_token":""},` +
+			`"b":{"label":"B","target_url":"https://b.example/x","inbound_token":"review-inbound-b-0001","outbound_token":"review-outbound-b-01"},` +
+			`"map":[{"a":"at","b":"epoch","transform":{"kind":"date","a_format":"rfc3339","b_format":"unix"}}],` +
+			`"drop_unmapped":false,"timeout_sec":15,"created_at":"2026-08-27T12:00:00Z","updated_at":"2026-08-27T12:00:00Z"}]}`, 1},
+		"0.5": {`{"version":1,"accounts":[{"id":"acme","name":"Acme","enabled":false,` +
+			`"a":{"label":"A","target_url":"","inbound_token":"review-inbound-a-0001","outbound_token":"","inbound_methods":["GET","POST"]},` +
+			`"b":{"label":"B","target_url":"","inbound_token":"review-inbound-b-0001","outbound_token":""},"map":[{"a":"[].sku","b":"[].code"}],` +
+			`"drop_unmapped":true,"timeout_sec":300,"strict_transforms":true,"rate_limit_per_min":60,"discover_until":"2026-12-24T12:00:00Z",` +
+			`"created_at":"2026-11-02T12:00:00Z","updated_at":"2026-12-24T12:00:00Z"}]}`, 1},
+	} {
+		logs := captureLog(t)
+		if err := os.WriteFile(p, []byte(tc.doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := OpenStore(p)
+		if err != nil || s.Count() != tc.n {
+			t.Errorf("%s: %v", name, err)
+		}
+		if logs.String() != "" {
+			t.Errorf("%s: %s", name, logs.String())
+		}
+	}
+}
+
+// A rule that is younger than an account is no reason to stop serving it.
+func TestAnAccountThatBreaksARuleIsServedWithAWarning(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	const doc = `{"version":1,"accounts":[{"id":"old","enabled":true,"a":{"inbound_token":"review-inbound-a-0001"},"b":{"inbound_token":"short-secret"},` +
+		`"map":[{"a":"at","b":"when","transform":{"kind":"date","a_format":"rfc3339","b_format":"2006-01-02 03:04"}}]}]}`
+	if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := captureLog(t)
+	s, err := OpenStore(p)
+	if err != nil {
+		t.Fatalf("an account that has been working stops the start: %v", err)
+	}
+	a, ok := s.Get("old")
+	if !ok || !a.Enabled || a.A.InboundToken != "review-inbound-a-0001" || len(a.Map) != 1 {
+		t.Errorf("the account changed on the way in: %+v", a)
+	}
+	out := logs.String()
+	if strings.Count(out, "WARNING") != 1 || !strings.Contains(out, `"old"`) || !strings.Contains(out, "map[0].transform.b_format") || !strings.Contains(out, "b.inbound_token") {
+		t.Errorf("want one warning that names the account and what is wrong:\n%s", out)
+	}
+	if strings.Contains(out, "short-secret") {
+		t.Errorf("a token is in the log:\n%s", out)
+	}
+	if _, _, err := s.Update(asInput(*a)); err == nil {
+		t.Error("saving it again was accepted")
+	}
+}
+
 // A corrupt state file must stop the process rather than silently start
 // with no accounts and begin refusing live traffic.
 func TestOpenStoreRejectsCorruptState(t *testing.T) {
@@ -323,11 +475,11 @@ func TestOutboundTokenNoneSentinelClears(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	// Blank on update keeps the stored token.
-	if acct, err := st.Update(mk("")); err != nil || acct.A.OutboundToken != "xk_partner_issued_aaaa" {
+	if acct, _, err := st.Update(mk("")); err != nil || acct.A.OutboundToken != "xk_partner_issued_aaaa" {
 		t.Fatalf("blank should keep stored token: %v / %q", err, acct.A.OutboundToken)
 	}
 	// "none" clears it.
-	acct, err := st.Update(mk("none"))
+	acct, _, err := st.Update(mk("none"))
 	if err != nil {
 		t.Fatalf("update with none: %v", err)
 	}

@@ -337,6 +337,26 @@ func TestStrayFieldsAreNamedInOrder(t *testing.T) {
 	}
 }
 
+// The refusal goes to the sender. A mapped field already has the other side's
+// name by the time it turns out to be in the way.
+func TestStrayFieldsAreNamedAsTheSenderWroteThem(t *testing.T) {
+	pairs := []FieldPair{
+		arrPair("data[].sku", "[].product_code"),
+		arrPair("extras[].x", "internal_extras[].y"),
+		{A: "note", B: "internal_risk_remark"},
+		{A: "customer.id", B: "ledger.party_ref"},
+	}
+	res := Translate(mustObj(t, `{"data":[{"sku":"s"}],"extras":[{"x":1}],"note":"n","customer":{"id":"c"},"free":1}`), pairs, AtoB, TranslateOptions{})
+	if got, want := arrNames(res.Refused), []string{"customer", "customer.id", "extras", "free", "note"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("refused %v, want %v", got, want)
+	}
+	// Under drop_unmapped only the mapped ones are in the way.
+	res = Translate(mustObj(t, `{"data":[{"sku":"s"}],"note":"n","free":1}`), pairs, AtoB, TranslateOptions{DropUnmapped: true})
+	if got := arrNames(res.Refused); !reflect.DeepEqual(got, []string{"note"}) {
+		t.Errorf("drop_unmapped: refused %v, want [note]", got)
+	}
+}
+
 func TestTranslateStrictInsideATopLevelArray(t *testing.T) {
 	pairs := []FieldPair{{A: "[].shipped", B: "[].shipped_epoch", Transform: arrDate}}
 	payload := func() map[string]any {

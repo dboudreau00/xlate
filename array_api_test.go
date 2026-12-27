@@ -156,6 +156,8 @@ func TestArrayRowsHonourDropUnmappedOnRequestsOnly(t *testing.T) {
 	ts := newAPI(t)
 	up := newArrUp(t)
 	acct := mustCreate(t, ts, arrAccountDoc("arrdrop", up.URL, map[string]any{"drop_unmapped": true}))
+	up.answer(`{"reference":"r-1","state":"kept","items":[{"product_code":"s1","quantity":2,"shipped_epoch":1709283600,"bin":"kept"},` +
+		`{"product_code":"s2","quantity":1,"shipped_epoch":1709370000}]}`)
 
 	r := call(t, ts, "POST", "/t/arrdrop/a2b", sideToken(acct, "a"), arrSenderMsg)
 	if r.status != 200 {
@@ -167,9 +169,9 @@ func TestArrayRowsHonourDropUnmappedOnRequestsOnly(t *testing.T) {
 	if _, body := up.got(); !sameJSON(t, body, wantDest) {
 		t.Errorf("destination received %s\nwant %s", body, wantDest)
 	}
-	// The response is never drop-filtered, so what the destination sent back
-	// keeps everything it had.
-	const wantBack = `{"ref":"r-1","lines":[{"sku":"s1","qty":2,"shipped":"2024-03-01T09:00:00Z"},` +
+	// The response is never drop-filtered: "state" and "bin" have no row either
+	// and are still there.
+	const wantBack = `{"ref":"r-1","state":"kept","lines":[{"sku":"s1","qty":2,"shipped":"2024-03-01T09:00:00Z","bin":"kept"},` +
 		`{"sku":"s2","qty":1,"shipped":"2024-03-02T09:00:00Z"}]}`
 	if !sameJSON(t, string(r.body), wantBack) {
 		t.Errorf("caller got %s\nwant %s", r.body, wantBack)

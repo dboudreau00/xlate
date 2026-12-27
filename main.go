@@ -9,12 +9,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -26,7 +28,7 @@ import (
 	"time"
 )
 
-const version = "0.5.2"
+const version = "0.5.3"
 
 // maxBodyCeiling is the most -max-body may be. A message is held in memory, so
 // a larger cap is a mistake, and near the top of int64 the limit on an answer
@@ -36,7 +38,27 @@ const maxBodyCeiling = 1 << 30
 //go:embed web/admin.html
 var adminHTML []byte
 
+// quietLog keeps payloads out of the process log. net/http finds bytes on an
+// idle connection when a destination sends a body with a 204, or more of one
+// than its Content-Length announced, and writes up to 4 KB of them to the
+// standard logger. It has no setting for that, so the line is cut here. (No
+// other line it writes by default quotes a body or a header, checked in the
+// pinned version.)
+type quietLog struct{ w io.Writer }
+
+func (q quietLog) Write(line []byte) (int, error) {
+	const until = "received on idle HTTP channel"
+	if i := bytes.Index(line, []byte(until)); i >= 0 {
+		if _, err := fmt.Fprintf(q.w, "%s (its content is not logged)\n", line[:i+len(until)]); err != nil {
+			return 0, err
+		}
+		return len(line), nil
+	}
+	return q.w.Write(line)
+}
+
 func main() {
+	log.SetOutput(quietLog{os.Stderr})
 	var (
 		listen     = flag.String("listen", ":8080", "listen address")
 		statePath  = flag.String("state", "xlate.state.json", "path to state file")
@@ -54,7 +76,7 @@ func main() {
 
 		tripThreshold = flag.Int("trip-threshold", 5, "refused attempts tolerated per account; the tripwire fires when exceeded")
 		tripWindow    = flag.Duration("trip-window", 5*time.Minute, "sliding window for counting refused attempts")
-		tripLock      = flag.Duration("trip-lock", 15*time.Minute, "lockout duration in mode=lock")
+		tripLock      = flag.Duration("trip-lock", defaultTripLock, "lockout duration in mode=lock, and in mode=freeze if an account cannot be saved as disabled")
 		tripMode      = flag.String("trip-mode", "lock", "tripwire action: lock | freeze | alert")
 
 		trustProxy  = flag.Bool("trust-proxy", false, "trust the first X-Forwarded-For hop for client IPs (only behind a proxy that strips it)")
@@ -104,6 +126,9 @@ func main() {
 	if *statePath == "" {
 		log.Fatal("-state must not be empty")
 	}
+	if err := checkAuditPath(*auditPath); err != nil {
+		log.Fatal(err)
+	}
 
 	token := *adminToken
 	if token == "" {
@@ -148,6 +173,11 @@ func main() {
 		log.Fatalf("listen: %v", err)
 	}
 
+	// On another port the same mistake gets this far, and stops here.
+	if err := claimFiles(*statePath, *auditPath); err != nil {
+		log.Fatal(err)
+	}
+
 	store, err := OpenStore(*statePath)
 	if err != nil {
 		log.Fatalf("state: %v", err)
@@ -190,7 +220,7 @@ func main() {
 		log.Printf("admin token (generated for this run — pin it with -admin-token or XLATE_ADMIN_TOKEN):")
 		log.Printf("  %s", token)
 	}
-	_ = audit.Emit("system", "server.start", map[string]any{
+	srv.auditEmit("system", "server.start", map[string]any{
 		"version": version, "listen": *listen, "accounts": store.Count(),
 		"trip_mode": *tripMode, "trip_threshold": *tripThreshold,
 	})
@@ -211,8 +241,14 @@ func main() {
 		if err := hs.Shutdown(ctx); err != nil {
 			log.Printf("shutdown: drain window expired with requests still in flight: %v", err)
 		}
-		_ = audit.Emit("system", "server.stop", map[string]any{"version": version})
-		_ = audit.Close()
+		if !srv.alerter.Wait(alertDrain) {
+			log.Printf("shutdown: an alert is still on its way after %s; what becomes of it is not on the trail", alertDrain)
+		}
+		srv.settleDenied(time.Now().Add(adminDeniedWindow))
+		srv.auditEmit("system", "server.stop", map[string]any{"version": version})
+		if err := audit.Close(); err != nil {
+			log.Printf("audit: %v", err)
+		}
 		close(done)
 	}()
 
@@ -225,6 +261,23 @@ func main() {
 		log.Fatalf("serve: %v", err)
 	}
 	<-done
+}
+
+// alertDrain is how long a stop waits for alerts that are being delivered. Two
+// attempts at five seconds and the pause between them fit.
+const alertDrain = 15 * time.Second
+
+// checkAuditPath refuses, at startup, a trail that is there and is not a file. A
+// trail has to be read back and synced: a pipe hung the start for ever, and
+// /dev/null logged a failed write for every refused request.
+func checkAuditPath(path string) error {
+	if path == "" {
+		return nil
+	}
+	if fi, err := os.Stat(path); err == nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("-audit %s is not a regular file; to run without a trail, give -audit \"\"", path)
+	}
+	return nil
 }
 
 // checkWebhook refuses, at startup, an alert webhook that could never deliver
@@ -252,7 +305,7 @@ func displayAddr(listen string) string {
 // newHTTPServer is the listener configuration, separate from main so a
 // test can run the real timeouts against the real handler chain.
 func newHTTPServer(addr string, h http.Handler) *http.Server {
-	hs := &http.Server{
+	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -269,10 +322,13 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		// No WriteTimeout: it would run while the handler waits on the
 		// upstream call. Writes have a deadline of their own, see armWrite.
 		//
+		// The HTTP/2 half of armWrite. The deadline there resets one stream,
+		// and the reset has to be written as well: a client that has stopped
+		// reading the connection itself never lets it out, and the handler
+		// would wait for ever. This closes such a connection.
+		HTTP2: &http.HTTP2Config{WriteByteTimeout: responseWriteTimeout},
 		// Pinned rather than inherited: this carries bearer credentials,
 		// and a future change to Go's default must not quietly lower it.
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 	}
-	boundHTTP2Writes(hs)
-	return hs
 }

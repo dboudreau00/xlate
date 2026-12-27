@@ -18,7 +18,7 @@ Then open `http://localhost:8080/admin/` and sign in with `demo-admin-token-plea
 
 Stop it with `./demo/stop.ps1` (or `./demo/stop.sh`); add `-Purge` / `--purge` to delete the scratch directory too.
 
-> Requires Go and, for the shell version, `curl` and `python3`.
+> Requires Go, and PowerShell 7 (`pwsh`, not the Windows PowerShell 5.1 that Windows comes with) or, for the shell version, `curl` and `python3`.
 
 ## What you get
 
@@ -27,7 +27,7 @@ Four accounts, each chosen to show a different thing:
 | Account | Shows |
 |---|---|
 | **acme** | The full pipeline — five field pairs including a `rfc3339 ⇄ unix` date transform, both legs translating. Some requests carry a deliberately malformed date, so you also see a fail-open warning. |
-| **northwind** | Refused traffic. A slice of requests arrive with a bad token, so the tripwire counter climbs and the account may badge as tripped. |
+| **northwind** | Refused traffic. Seven requests arrive with a bad token and trip the wire, which the script then resets. The dashboard counts them under **Refused**, and `tripwire.trip` and `tripwire.reset` are on the trail. |
 | **contoso** | Onboarding. It has **no field map at all** and discovery is open — the partner's vocabulary was learned from the requests they sent. Open it and scroll to **Field discovery**: every path they sent, with its JSON type, and an **Add pair** button that drops it straight into the field map. |
 | **legacy-crm** | A disabled account, greyed out in the list. |
 

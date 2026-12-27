@@ -1,7 +1,7 @@
 BIN ?= xlate
 GO  ?= go
 
-.PHONY: all build run fmt fmt-check vet lint test test-race e2e cover bench load docs-check docker demo demo-stop vuln check clean
+.PHONY: all build run fmt fmt-check vet lint test test-race e2e livetest cover bench load docs-check docker demo demo-stop vuln check clean
 
 all: check build
 
@@ -15,16 +15,18 @@ fmt:
 	gofmt -w .
 
 fmt-check:
-	@out="$$(gofmt -l .)"; \
+	@out="$$("$$($(GO) env GOROOT)/bin/gofmt" -l .)"; \
 	if [ -n "$$out" ]; then echo "gofmt required:"; echo "$$out"; exit 1; fi
 
 vet:
 	$(GO) vet ./...
 	$(GO) vet -tags e2e ./...
 	$(GO) vet -tags tutorial ./...
+	cd livetest && $(GO) vet .
+	cd demo/upstream && $(GO) vet .
 
-# staticcheck is not vendored; install with
-#   go install honnef.co/go/tools/cmd/staticcheck@latest
+# staticcheck is not vendored; install the version CI uses with
+#   go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
 lint:
 	staticcheck -checks=all ./...
 
@@ -39,6 +41,10 @@ test-race:
 e2e:
 	$(GO) test -tags e2e -count=1 -timeout 10m ./...
 
+# The binary between two partners on real ports. See livetest/README.md.
+livetest: build
+	cd livetest && XLATE_BIN=../$(BIN) $(GO) run .
+
 cover:
 	$(GO) test -covermode=atomic -coverprofile=cover.out ./...
 	$(GO) tool cover -func=cover.out | tail -n 1
@@ -46,8 +52,8 @@ cover:
 bench:
 	$(GO) test -bench . -benchmem -benchtime 2s -run '^$$' ./...
 
-# Replays TUTORIAL.md against a real server and prints the actual
-# responses, so the documented output cannot drift from reality.
+# Runs the commands in TUTORIAL.md against a real server and holds every answer
+# against the one the document shows, so neither can change without the other.
 docs-check:
 	$(GO) test -tags tutorial -run TestTutorialTranscript -count=1 -v ./...
 
@@ -69,13 +75,13 @@ demo:
 demo-stop:
 	./demo/stop.sh --purge
 
-# govulncheck is not vendored; install with
-#   go install golang.org/x/vuln/cmd/govulncheck@latest
+# govulncheck is not vendored; install the version CI uses with
+#   go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
 vuln:
 	govulncheck ./...
 
 # The gate CI runs.
-check: fmt-check vet test-race e2e docs-check
+check: fmt-check vet test-race e2e docs-check livetest
 
 clean:
 	rm -f $(BIN) $(BIN).exe cover.out

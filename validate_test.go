@@ -66,6 +66,20 @@ func TestValidateDateFormatRejectsPartialDates(t *testing.T) {
 	}
 }
 
+// Without AM or PM half of every day reads back as the other half.
+func TestValidateDateFormatNeedsAMOrPM(t *testing.T) {
+	for _, f := range []string{"2006-01-02 03:04:05", "02/01/2006 3:04", "Jan 2 2006 3h -0700"} {
+		if err := validateDateFormat(f); err == nil || !strings.Contains(err.Error(), "AM or PM") {
+			t.Errorf("%q: want it refused for its clock, got %v", f, err)
+		}
+	}
+	for _, f := range []string{"2006-01-02 03:04:05 PM", "02/01/2006 3:04pm", "2006-01-02 15:04:05"} {
+		if err := validateDateFormat(f); err != nil {
+			t.Errorf("%q: %v", f, err)
+		}
+	}
+}
+
 // A layout must survive a format/parse round trip, or the reverse leg
 // silently fails open for every response.
 func TestValidateDateFormatRequiresRoundTrip(t *testing.T) {
@@ -94,6 +108,25 @@ func TestHeaderSafeRejectsInjection(t *testing.T) {
 		if !headerSafe(s) {
 			t.Errorf("%q should be header-safe", s)
 		}
+	}
+}
+
+// The limits are stated in characters, so a name that is not in English gets as
+// many as one that is.
+func TestLimitsCountCharacters(t *testing.T) {
+	a := &Account{ID: "x", Name: strings.Repeat("支", maxNameLen), A: Endpoint{Label: strings.Repeat("払", maxLabelLen)},
+		Map: []FieldPair{{A: strings.Repeat("い", maxPathLen), B: "b"}}}
+	applyDefaults(a)
+	if ve := validateAccountDoc(a); len(ve) > 0 {
+		t.Errorf("at the limits: %v", ve)
+	}
+	a.Name, a.A.Label, a.Map[0].A = a.Name+"x", a.A.Label+"x", a.Map[0].A+"x"
+	if ve := validateAccountDoc(a); len(ve) != 3 {
+		t.Errorf("one over each limit: want three refusals, got %v", ve)
+	}
+	// A path a map may contain is a name a query can address.
+	if !queryPath(strings.Repeat("い", maxPathLen)) || queryPath(strings.Repeat("い", maxPathLen+1)) {
+		t.Error("the query names that are looked up are not those a map may contain")
 	}
 }
 

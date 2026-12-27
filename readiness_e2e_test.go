@@ -3,9 +3,11 @@
 package main
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -114,6 +116,36 @@ func TestE2ETLSServing(t *testing.T) {
 	}
 }
 
+// The language version in go.mod decides which defaults a new toolchain runs
+// with. An old one had this binary offer 3DES to whoever asked for it.
+func TestE2ETLSRefusesObsoleteCiphers(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath, keyPath := certificate(t, t.TempDir(), key)
+	in := &instance{base: fmt.Sprintf("127.0.0.1:%d", freePort(t)), log: &logCapture{}}
+	dir := t.TempDir()
+	in.cmd = exec.Command(binary(t), "-listen", in.base, "-state", filepath.Join(dir, "s.json"), "-audit", filepath.Join(dir, "t.jsonl"),
+		"-admin-token", adminTok, "-tls-cert", certPath, "-tls-key", keyPath)
+	in.cmd.Stderr = in.log
+	if err := in.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(in.stop)
+	only := func(suite uint16) error {
+		c, err := tls.Dial("tcp", in.base, &tls.Config{InsecureSkipVerify: true, MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{suite}})
+		if err == nil {
+			c.Close()
+		}
+		return err
+	}
+	waitFor(t, "a TLS 1.2 client", func() bool { return only(tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) == nil })
+	if only(tls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA) == nil {
+		t.Error("3DES was accepted")
+	}
+}
+
 // selfSigned writes a throwaway ECDSA certificate/key pair for
 // 127.0.0.1 and returns their paths.
 func selfSigned(t *testing.T, dir string) (certPath, keyPath string) {
@@ -122,6 +154,11 @@ func selfSigned(t *testing.T, dir string) (certPath, keyPath string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return certificate(t, dir, key)
+}
+
+func certificate(t *testing.T, dir string, key crypto.Signer) (certPath, keyPath string) {
+	t.Helper()
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "xlate-e2e"},
@@ -131,7 +168,7 @@ func selfSigned(t *testing.T, dir string) (certPath, keyPath string) {
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +182,7 @@ func selfSigned(t *testing.T, dir string) (certPath, keyPath string) {
 		t.Fatal(err)
 	}
 	certOut.Close()
-	keyDER, err := x509.MarshalECPrivateKey(key)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +190,7 @@ func selfSigned(t *testing.T, dir string) (certPath, keyPath string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pem.Encode(keyOut, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}); err != nil {
+	if err := pem.Encode(keyOut, &pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}); err != nil {
 		t.Fatal(err)
 	}
 	keyOut.Close()

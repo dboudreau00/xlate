@@ -63,6 +63,24 @@ func binary(t *testing.T) string {
 	return binPath
 }
 
+// raceBinary is xlate built with the race detector, which needs a C compiler.
+// Without one it is the ordinary binary, and detects is false.
+func raceBinary(t *testing.T) (path string, detects bool) {
+	t.Helper()
+	out := binary(t) + ".race"
+	if isWindows() {
+		out += ".exe"
+	}
+	if b, err := exec.Command("go", "build", "-race", "-o", out, ".").CombinedOutput(); err != nil {
+		if why := string(b); !strings.Contains(why, "requires cgo") && !strings.Contains(why, "C compiler") && !strings.Contains(why, "not supported") {
+			t.Fatalf("build with -race: %v\n%s", err, b)
+		}
+		t.Logf("no race detector here, so only crashes and wrong answers would show: %s", b)
+		return binary(t), false
+	}
+	return out, true
+}
+
 func isWindows() bool { return os.PathSeparator == '\\' }
 
 func freePort(t *testing.T) int {
@@ -82,7 +100,7 @@ type instance struct {
 	statePath string
 	auditPath string
 	cmd       *exec.Cmd
-	log       *bytes.Buffer
+	log       *logCapture // the process writes to it while tests read
 	stopped   bool
 }
 
@@ -90,7 +108,11 @@ type instance struct {
 // waits for /healthz to answer.
 func start(t *testing.T, extra ...string) *instance {
 	t.Helper()
-	bin := binary(t)
+	return startBinary(t, binary(t), extra...)
+}
+
+func startBinary(t *testing.T, bin string, extra ...string) *instance {
+	t.Helper()
 	dir := t.TempDir()
 	port := freePort(t)
 	in := &instance{
@@ -98,7 +120,7 @@ func start(t *testing.T, extra ...string) *instance {
 		dir:       dir,
 		statePath: filepath.Join(dir, "state.json"),
 		auditPath: filepath.Join(dir, "audit.jsonl"),
-		log:       &bytes.Buffer{},
+		log:       &logCapture{},
 	}
 	args := append([]string{
 		"-listen", fmt.Sprintf("127.0.0.1:%d", port),
@@ -977,6 +999,7 @@ func TestTripwireLockAndSignedAlert(t *testing.T) {
 	tok := inboundToken(acct, "a")
 
 	// Threshold 2 => the tripwire fires when exceeded, i.e. on the 3rd 401.
+	tripped := time.Now()
 	for i := 1; i <= 3; i++ {
 		st, _, _ := do(t, "POST", in.base+"/t/trip/a2b", "bad-token", map[string]any{"x": 1}, nil)
 		if st != 401 {
@@ -1036,6 +1059,9 @@ func TestTripwireLockAndSignedAlert(t *testing.T) {
 		for time.Now().Before(deadline) {
 			st, _, _ := do(t, "POST", in.base+"/t/trip/a2b", tok, map[string]any{"x": 1}, nil)
 			if st == 200 {
+				if d := time.Since(tripped); d < 4*time.Second {
+					t.Errorf("the lock ended after %v, and -trip-lock said 4s", d)
+				}
 				return
 			}
 			time.Sleep(250 * time.Millisecond)
@@ -1219,7 +1245,8 @@ func TestPanicRecoveryDoesNotLeakStack(t *testing.T) {
 func TestConcurrentIngestIsRaceFree(t *testing.T) {
 	up := newUpstream()
 	defer up.Close()
-	in := start(t)
+	bin, detects := raceBinary(t)
+	in := startBinary(t, bin)
 
 	acct := mkAccount(t, in, map[string]any{
 		"id": "conc", "enabled": true,
@@ -1261,7 +1288,17 @@ func TestConcurrentIngestIsRaceFree(t *testing.T) {
 	for e := range errs {
 		t.Error(e)
 	}
-	if strings.Contains(in.log.String(), "panic") {
-		t.Errorf("server logged a panic:\n%s", in.log.String())
+	// Things an operator does meanwhile touch the same state.
+	for _, path := range []string{"/api/admin/stats", "/api/admin/logs", "/api/admin/tripwire", "/api/admin/accounts"} {
+		if st, _, b := do(t, "GET", in.base+path, adminTok, nil, nil); st != 200 {
+			t.Errorf("GET %s: %d %s", path, st, b)
+		}
+	}
+	out := in.log.String()
+	if strings.Contains(out, "panic") {
+		t.Errorf("server logged a panic:\n%s", out)
+	}
+	if detects && strings.Contains(out, "DATA RACE") {
+		t.Errorf("the race detector reports:\n%s", out)
 	}
 }

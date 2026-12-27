@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -104,7 +105,7 @@ func queryPayload(raw string) (map[string]any, error) {
 // borrowed from the map validator, so a change to what a map may contain does
 // not silently change which query names expand.
 func queryPath(k string) bool {
-	if k == "" || len(k) > maxPathLen || !utf8.ValidString(k) {
+	if k == "" || utf8.RuneCountInString(k) > maxPathLen || !utf8.ValidString(k) {
 		return false
 	}
 	segments := strings.Split(k, ".")
@@ -195,9 +196,73 @@ func queryValues(m map[string]any) (url.Values, error) {
 	return out, nil
 }
 
+// unmappedParams refuses, by name, what Translate left behind in the payload of
+// a query: parameters no row of the map addresses. It lists the first few in
+// order, as every refusal does.
+func unmappedParams(left map[string]any) error {
+	vals, err := queryValues(left)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(vals))
+	for name := range vals {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var ve ValidationErrors
+	for _, name := range names[:min(len(names), maxLoggedFields)] {
+		ve.add("query."+safeLogValue(name, maxLoggedFieldName),
+			"is not mapped, and this account forwards mapped fields only")
+	}
+	if len(ve) == 0 {
+		return nil
+	}
+	return ve
+}
+
+// sameParam reports whether some server would take the parameter name for the
+// one called have. Many fold letter case. PHP also drops spaces in front, reads
+// a dot, a space or a bracket as an underscore and stops at a NUL, so there
+// "tenant.id" replaces "tenant_id", "tenant_id[]" turns it into a list, and a
+// plain "scope" throws away a fixed "scope[tenant]". Only letters and digits are
+// compared, which covers those and frameworks that take "tenant-id" for
+// "tenantId".
+func sameParam(name, have string) bool {
+	base, _, _ := strings.Cut(name, "[")
+	haveBase, _, _ := strings.Cut(have, "[")
+	return paramKey(name) == paramKey(have) || paramKey(base) == paramKey(have) || paramKey(name) == paramKey(haveBase)
+}
+
+func paramKey(name string) string {
+	name, _, _ = strings.Cut(name, "\x00")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, name)
+}
+
+// hasQuery reports whether a target URL has a query of its own. A target has no
+// fragment, so everything after the question mark is one.
+func hasQuery(target string) bool {
+	_, query, _ := strings.Cut(target, "?")
+	return query != ""
+}
+
+// withoutQuery cuts a Location where its query begins. A sign-in page is often
+// told where to return to in its own path, percent-encoded, so that form of the
+// question mark ends it as well.
+func withoutQuery(location string) string {
+	for _, mark := range []string{"?", "%3F", "%3f"} {
+		location, _, _ = strings.Cut(location, mark)
+	}
+	return location
+}
+
 // withQuery appends the translated parameters to the target URL's own query.
-// What the target fixes is kept byte for byte and always wins: a parameter of
-// the same name, in any letter case since some servers fold it, is refused.
+// What the target fixes is kept byte for byte and always wins: a parameter some
+// server could take for one of those (see sameParam) is refused.
 // Host, path and scheme are the operator's and are never touched.
 func withQuery(target string, add url.Values) (string, error) {
 	if len(add) == 0 {
@@ -213,7 +278,7 @@ func withQuery(target string, add url.Values) (string, error) {
 	}
 	for name := range add {
 		for have := range fixed {
-			if strings.EqualFold(name, have) {
+			if sameParam(name, have) {
 				return "", errQueryClash
 			}
 		}

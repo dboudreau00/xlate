@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,7 +119,7 @@ func TestAdminDeniedLogCannotBeForged(t *testing.T) {
 	}
 }
 
-func TestRedactTargetErr(t *testing.T) {
+func TestRedactErr(t *testing.T) {
 	const secret = "sk_live_abc123"
 	target := "https://partner.example/v1/pay?api_key=" + secret
 
@@ -136,7 +137,7 @@ func TestRedactTargetErr(t *testing.T) {
 		{"re-serialised form", &url.Error{Op: "Post", URL: serialised, Err: errors.New("context deadline exceeded")}, rawTarget},
 		{"wrapped", fmt.Errorf("forward: %w", &url.Error{Op: "Post", URL: target, Err: errors.New("EOF")}), "https://elsewhere.example/"},
 	} {
-		got := redactTargetErr(tc.err, tc.raw)
+		got := redactErr(tc.err, tc.raw)
 		if strings.Contains(got, secret) {
 			t.Errorf("%s: credential survived redaction: %s", tc.name, got)
 		}
@@ -144,8 +145,46 @@ func TestRedactTargetErr(t *testing.T) {
 			t.Errorf("%s: host should stay for diagnosis: %s", tc.name, got)
 		}
 	}
-	if got := redactTargetErr(nil, target); got != "" {
+	if got := redactErr(nil, target); got != "" {
 		t.Errorf("nil error should redact to empty, got %q", got)
+	}
+}
+
+// What the other side sent is quoted by net/http, and goes. What went wrong is
+// said in its own words, and stays: DEPLOYMENT.md tells people to look for it.
+// The error quotes the URL, and quoting changes one that has a quote or a
+// backslash in it. It was not recognised then and was written out whole.
+func TestRedactErrKnowsAQuotedURL(t *testing.T) {
+	for _, target := range []string{`http://127.0.0.1:1/hook?token=SEK"RET`, `http://127.0.0.1:1/hook?token=SEK\RET`, "http://127.0.0.1:1/h\u00a0k?token=SEKRET"} {
+		_, err := (&http.Client{Timeout: 2 * time.Second}).Get(target)
+		if err == nil {
+			t.Fatal("the connection was expected to fail")
+		}
+		if got := redactErr(err, target); !strings.HasPrefix(got, `Get "http://127.0.0.1:1": dial tcp`) || strings.Contains(got, "SEK") {
+			t.Errorf("%s: %s", target, got)
+		}
+	}
+}
+
+func TestRedactErrDropsWhatIsQuoted(t *testing.T) {
+	const target = "https://b.example/pay?key=k"
+	failed := func(why string) string {
+		return redactErr(&url.Error{Op: "Post", URL: target, Err: errors.New(why)}, target)
+	}
+	for why, want := range map[string]string{
+		`net/http: HTTP/1.x transport connection broken: malformed HTTP status code "4000-0000"`: `net/http: HTTP/1.x transport connection broken: malformed HTTP status code …`,
+		`malformed MIME header: missing colon: "X-Card 4000-0000 Bob"`:                           `malformed MIME header: missing colon: …`,
+		`failed to parse Location header "https://b.example/%zz?s=9": parse "x": bad`:            `failed to parse Location header …`,
+		`message cannot contain multiple Content-Length headers; got ["5" "4000"]`:               `message cannot contain multiple Content-Length headers; got …`,
+		// Nothing of these came from the destination's answer.
+		`tls: failed to verify certificate: x509: certificate signed by unknown authority`: `tls: failed to verify certificate: x509: certificate signed by unknown authority`,
+		`dial tcp: lookup b.example on 127.0.0.53:53: no such host`:                        `dial tcp: lookup b.example on 127.0.0.53:53: no such host`,
+		`dial tcp 10.0.0.1:443: connect: connection refused`:                               `dial tcp 10.0.0.1:443: connect: connection refused`,
+		`context deadline exceeded`:                                                        `context deadline exceeded`,
+	} {
+		if got := failed(why); got != `Post "https://b.example": `+want {
+			t.Errorf("%s\nbecame %s", why, got)
+		}
 	}
 }
 
@@ -419,9 +458,6 @@ func TestStalledReaderIsDropped(t *testing.T) {
 		{name: "HTTP/2, stream not read", proto: "HTTP/2.0", h2: true, reads: true, send: string(h2Get(false))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.h2 && !tc.reads && !http2WritesBounded {
-				t.Skip("needs net/http from Go 1.24, see http2_old.go")
-			}
 			t.Parallel()
 			var srv *Server
 			ts := newAPI(t, func(s *Server) { srv, s.adminHTML, s.maxBody = s, big, 32<<20 })
@@ -455,7 +491,10 @@ func TestStalledReaderIsDropped(t *testing.T) {
 			select {
 			case <-rs.closed:
 			case <-time.After(20 * time.Second):
-				t.Error("the connection is still open")
+				// Seen three times on Windows and never explained. The handler is
+				// done here, so what the server is waiting for is in the stacks.
+				stacks := make([]byte, 1<<20)
+				t.Errorf("the connection is still open\n%s", stacks[:runtime.Stack(stacks, true)])
 			}
 		})
 	}
@@ -464,7 +503,9 @@ func TestStalledReaderIsDropped(t *testing.T) {
 // The deadline is for a client that has stopped, not for a slow one: as long as
 // it keeps reading it gets everything, however long the whole body takes.
 func TestSlowReaderGetsTheWholeAnswer(t *testing.T) {
-	const deadline = 600 * time.Millisecond
+	// Windows looks at a closed receive window again after 300 ms and then after
+	// 600, so on loopback one piece can take that long whatever the client does.
+	const deadline = 1500 * time.Millisecond
 	shortWriteTimeout(t, deadline)
 	page := bytes.Repeat([]byte("0123456789abcdef"), 1<<20)
 	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
@@ -496,12 +537,12 @@ func TestSlowReaderGetsTheWholeAnswer(t *testing.T) {
 				if err != nil {
 					t.Fatalf("cut off after %d of %d bytes and %v: %v", int64(got.Len())+n, len(page), time.Since(start), err)
 				}
-				time.Sleep(30 * time.Millisecond)
+				time.Sleep(40 * time.Millisecond)
 			}
 			if !bytes.Equal(got.Bytes(), page) {
 				t.Errorf("got %d bytes, want %d unchanged", got.Len(), len(page))
 			}
-			if d := time.Since(start); d < 2*deadline {
+			if d := time.Since(start); d < deadline*3/2 {
 				t.Errorf("read in %v, too fast to show anything with a deadline of %v", d, deadline)
 			}
 		})

@@ -5,7 +5,10 @@
 *.state.json
 *.state.json.tmp
 *.audit.jsonl
+*.audit.jsonl.gz
+*.lock
 *.env
+run-xlate.sh
 *.zip
 *.exe
 xlate
