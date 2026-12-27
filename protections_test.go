@@ -94,7 +94,8 @@ func TestConsolePolicyFitsThePage(t *testing.T) {
 		t.Errorf("the policy forbids inline handlers, and the page has one: %s", m)
 	}
 	// A checkout on Windows may have other line ends. The browser hashes the same.
-	if consoleCSP(bytes.ReplaceAll(adminHTML, []byte("\n"), []byte("\r\n"))) != csp {
+	lf := bytes.ReplaceAll(adminHTML, []byte("\r\n"), []byte("\n"))
+	if consoleCSP(lf) != csp || consoleCSP(bytes.ReplaceAll(lf, []byte("\n"), []byte("\r\n"))) != csp {
 		t.Error("the policy depends on how the file was checked out")
 	}
 }
