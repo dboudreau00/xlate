@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -313,43 +314,41 @@ func (a *Alerter) Send(payload map[string]any) {
 // or query (Slack, Discord, generic token-in-query receivers), and the
 // trail's own rule is that credentials never appear in it.
 func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return "(unparseable webhook url)"
+		return "(unparseable url)"
 	}
 	return u.Scheme + "://" + u.Host
 }
 
-// redactErr strips the full webhook URL out of an error's text —
-// net/http errors embed the request URL verbatim.
+// redactErr makes the error of an outbound request fit for a log: it keeps
+// which host was called and what went wrong, and nothing either side sent.
+//
+// net/http puts the request's URL into the error, re-serialised and quoted, so
+// that it can differ from the configured one in more than the query a GET adds.
+// That part is therefore written anew, not searched for.
 func redactErr(err error, rawURL string) string {
 	if err == nil {
 		return ""
 	}
-	return strings.ReplaceAll(err.Error(), rawURL, redactURL(rawURL))
-}
-
-// redactTargetErr is redactErr for a forwarded request. net/http builds
-// the error from the request's re-serialised URL, which can differ from
-// the configured string, so that form is redacted as well.
-//
-// The longer of the two goes first. A request that carries a query is the
-// configured URL plus that query, so replacing the configured one first
-// leaves the query, which is partner data, in the text.
-func redactTargetErr(err error, rawURL string) string {
-	if err == nil {
-		return ""
-	}
-	urls := []string{rawURL}
+	s := err.Error()
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		urls = append(urls, ue.URL)
+		s = fmt.Sprintf("%s %q: %v", ue.Op, redactURL(ue.URL), ue.Err)
 	}
-	sort.SliceStable(urls, func(i, j int) bool { return len(urls[i]) > len(urls[j]) })
-	s := err.Error()
-	for _, u := range urls {
-		if u != "" {
-			s = strings.ReplaceAll(s, u, redactURL(u))
+	if rawURL != "" {
+		s = strings.ReplaceAll(s, rawURL, redactURL(rawURL))
+	}
+	// After the URL, net/http quotes what the other side sent if that was not
+	// good HTTP: a status line, a header, a Location. That can be payload. What
+	// it says in its own words about names, connections and certificates is not
+	// quoted, and stays.
+	if head, tail, ok := strings.Cut(s, `": `); ok {
+		if why, _, quotes := strings.Cut(tail, `"`); quotes {
+			s = head + `": ` + strings.TrimRight(why, " [(") + " …"
 		}
 	}
 	return s

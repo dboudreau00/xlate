@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -371,6 +372,87 @@ func TestADeadHTTP2ConnectionIsReplaced(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // What a destination sent stays out of the logs
+
+const leakMark = "DE00-REVIEW-0001"
+
+// brokenAnswers are answers that are wrong in ways net/http talks about, each
+// with something in it that nobody may write down.
+var brokenAnswers = map[string]string{
+	"a 204 with a body":        "HTTP/1.1 204 No Content\r\n\r\n{\"iban\":\"" + leakMark + "\"}",
+	"a 304 with a body":        "HTTP/1.1 304 Not Modified\r\n\r\n{\"iban\":\"" + leakMark + "\"}",
+	"a length that is short":   "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}" + leakMark,
+	"no header at all":         "{\"iban\": \"" + leakMark + "\"}\r\n\r\n",
+	"a broken status":          "HTTP/1.1 " + leakMark + " OK\r\n\r\n",
+	"a broken header":          "HTTP/1.1 200 OK\r\nX-Card " + leakMark + "\r\nContent-Length: 2\r\n\r\n{}",
+	"a broken length":          "HTTP/1.1 200 OK\r\nContent-Length: " + leakMark + "\r\n\r\n{}",
+	"two lengths":              "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: " + leakMark + "\r\n\r\n{}",
+	"an unknown encoding":      "HTTP/1.1 200 OK\r\nTransfer-Encoding: " + leakMark + "\r\n\r\n{}",
+	"a redirect to nowhere":    "HTTP/1.1 302 Found\r\nLocation: https://b.example/%zz?iban=" + leakMark + "\r\nContent-Length: 0\r\n\r\n",
+	"a chunk that is not one":  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + leakMark + "\r\n",
+	"a status line too short":  leakMark + "\r\n\r\n",
+	"a version nobody has":     "HTTP/" + leakMark + " 200 OK\r\n\r\n",
+	"informational, then junk": "HTTP/1.1 103 Early Hints\r\nX: y\r\n\r\n" + leakMark + "\r\n\r\n",
+}
+
+func TestBrokenAnswersLeaveNoPayloadInAnyLog(t *testing.T) {
+	logs := captureLog(t)
+	log.SetOutput(quietLog{logs}) // as main does; captureLog puts the old one back
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	spoke := 0
+	for name, answer := range brokenAnswers {
+		id := strings.NewReplacer(" ", "-", ",", "").Replace(name)
+		// Some never end, by the rules of HTTP, so nobody should wait long.
+		mustCreate(t, ts, map[string]any{"id": id, "timeout_sec": 1, "a": map[string]any{"inbound_token": mtAIn}, "b": map[string]any{"target_url": rawDest(t, answer)}})
+		before := len(logs.String())
+		call(t, ts, "POST", "/t/"+id+"/a2b", mtAIn, `{"x":1}`)
+		row := srv.logs.List(id, 1)[0]
+		if strings.Contains(row.Err, leakMark) {
+			t.Errorf("%s: in the activity log: %s", name, row.Err)
+		}
+		if row.Err != "" && !strings.Contains(row.Err, "http://127.0.0.1") && row.Upstream == 0 {
+			t.Errorf("%s: the activity log no longer says which host: %s", name, row.Err)
+		}
+		if strings.HasPrefix(name, "a 204") || strings.HasPrefix(name, "a length") {
+			// net/http notices the rest when it next looks at the connection.
+			waitFor(t, "net/http to report the bytes that were left over", func() bool {
+				return strings.Contains(logs.String()[before:], "idle HTTP channel")
+			})
+			spoke++
+		}
+	}
+	if spoke != 2 {
+		t.Errorf("%d of the answers that net/http logs were tried, want 2", spoke)
+	}
+	if out := logs.String(); strings.Contains(out, "REVIEW") {
+		t.Errorf("payload in the process log:\n%s", out)
+	}
+	if trail := strictTrail(t, srv); strings.Contains(trail, "REVIEW") {
+		t.Errorf("payload on the audit trail:\n%s", trail)
+	}
+}
+
+func TestQuietLogCutsOnlyWhatItMust(t *testing.T) {
+	var out strings.Builder
+	l := log.New(quietLog{&out}, "", 0)
+	l.Print("admin auth denied (ip 192.0.2.1)")
+	l.Printf("Unsolicited response received on idle HTTP channel starting with %q; err=%v", "secret", nil)
+	want := "admin auth denied (ip 192.0.2.1)\n" +
+		"Unsolicited response received on idle HTTP channel (its content is not logged)\n"
+	if out.String() != want {
+		t.Errorf("got  %q\nwant %q", out.String(), want)
+	}
+	if err := log.New(quietLog{failingWriter{}}, "", 0).Output(1, "received on idle HTTP channel"); err == nil {
+		t.Error("a failed write was reported as done")
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("full") }
+
+// ---------------------------------------------------------------------------
+// Redirects
 
 // post sends a message that is given up with ctx, so that a test about waiting
 // fails instead of waiting itself.

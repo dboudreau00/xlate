@@ -585,7 +585,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		// opposite party and does not need our internal topology.
 		// net/http embeds the request URL in the error, and target URLs
 		// can carry a credential in the query; redact before it is stored.
-		redacted := truncate(redactTargetErr(err, to.TargetURL), 240)
+		redacted := truncate(redactErr(err, to.TargetURL), 240)
 		entry.Status = http.StatusBadGateway
 		entry.Err = redacted
 		s.auditEmit("account:"+id, "ingest.error", map[string]any{

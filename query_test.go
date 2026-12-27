@@ -334,7 +334,7 @@ func closedPort(t *testing.T) string {
 	return "http://" + addr
 }
 
-func TestRedactTargetErrKeepsNoQuery(t *testing.T) {
+func TestRedactErrKeepsNoQuery(t *testing.T) {
 	srv := closedPort(t)
 	cl := &http.Client{Timeout: 2 * time.Second}
 
@@ -354,7 +354,7 @@ func TestRedactTargetErrKeepsNoQuery(t *testing.T) {
 			if err == nil {
 				t.Fatal("the connection was expected to fail")
 			}
-			got := redactTargetErr(err, tc.target)
+			got := redactErr(err, tc.target)
 			for _, leak := range []string{"PII-123", "SECRET", "payment_proof", "key=", "/api"} {
 				if strings.Contains(got, leak) {
 					t.Errorf("redacted error still carries %q: %s", leak, got)
@@ -366,10 +366,13 @@ func TestRedactTargetErrKeepsNoQuery(t *testing.T) {
 		})
 	}
 
-	if got := redactTargetErr(nil, "http://x"); got != "" {
+	if got := redactErr(nil, "http://x"); got != "" {
 		t.Errorf("nil error = %q", got)
 	}
-	if got := redactTargetErr(errors.New("plain"), ""); got != "plain" {
+	if got := redactErr(errors.New("cannot reach https://b.example/pay?key=k now"), "https://b.example/pay?key=k"); got != "cannot reach https://b.example now" {
+		t.Errorf("an error of another kind that names the target: %q", got)
+	}
+	if got := redactErr(errors.New("plain"), ""); got != "plain" {
 		t.Errorf("an empty configured URL must not rewrite the text: %q", got)
 	}
 }

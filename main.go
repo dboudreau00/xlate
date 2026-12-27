@@ -9,12 +9,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -36,7 +38,27 @@ const maxBodyCeiling = 1 << 30
 //go:embed web/admin.html
 var adminHTML []byte
 
+// quietLog keeps payloads out of the process log. net/http finds bytes on an
+// idle connection when a destination sends a body with a 204, or more of one
+// than its Content-Length announced, and writes up to 4 KB of them to the
+// standard logger. It has no setting for that, so the line is cut here. (No
+// other line it writes by default quotes a body or a header, checked in the
+// pinned version.)
+type quietLog struct{ w io.Writer }
+
+func (q quietLog) Write(line []byte) (int, error) {
+	const until = "received on idle HTTP channel"
+	if i := bytes.Index(line, []byte(until)); i >= 0 {
+		if _, err := fmt.Fprintf(q.w, "%s (its content is not logged)\n", line[:i+len(until)]); err != nil {
+			return 0, err
+		}
+		return len(line), nil
+	}
+	return q.w.Write(line)
+}
+
 func main() {
+	log.SetOutput(quietLog{os.Stderr})
 	var (
 		listen     = flag.String("listen", ":8080", "listen address")
 		statePath  = flag.String("state", "xlate.state.json", "path to state file")

@@ -85,3 +85,23 @@ func TestSecondInstanceLeavesTheTrailAlone(t *testing.T) {
 		t.Errorf("the trail no longer verifies: %s", b)
 	}
 }
+
+// net/http writes what a destination sent out of turn to the process log, which
+// is the journal or docker logs. Whether that is stopped can only be seen on the
+// binary, because main is where it is done.
+func TestNoPayloadInTheRealProcessLog(t *testing.T) {
+	in := start(t)
+	for id, answer := range map[string]string{
+		"empty": brokenAnswers["a 204 with a body"],
+		"short": brokenAnswers["a length that is short"],
+	} {
+		acct := mkAccount(t, in, map[string]any{"id": id, "b": map[string]any{"target_url": rawDest(t, answer)}})
+		do(t, "POST", in.base+"/t/"+id+"/a2b", inboundToken(acct, "a"), `{"x":1}`, nil)
+	}
+	waitFor(t, "net/http to report the bytes that were left over", func() bool {
+		return strings.Count(in.log.String(), "idle HTTP channel") == 2
+	})
+	if out := in.log.String(); strings.Contains(out, "REVIEW") {
+		t.Errorf("payload in the process log:\n%s", out)
+	}
+}
