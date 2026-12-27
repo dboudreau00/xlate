@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	wire "encoding/binary"
+	wire "encoding/binary" // the end-to-end suite has a binary of its own
 	"errors"
 	"fmt"
 	"io"

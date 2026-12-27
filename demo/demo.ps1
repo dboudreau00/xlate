@@ -1,3 +1,4 @@
+#Requires -Version 7
 <#
 .SYNOPSIS
   Brings up a fully populated xlate demo: gateway, mock destination,
@@ -150,7 +151,7 @@ Write-Host ""
 Write-Host "  Try:" -ForegroundColor DarkGray
 Write-Host "    Dashboard  totals, per-minute chart, per-account rollup" -ForegroundColor DarkGray
 Write-Host "    contoso    open it -> field discovery learned its vocabulary" -ForegroundColor DarkGray
-Write-Host "    northwind  refused attempts, tripwire counter" -ForegroundColor DarkGray
+Write-Host "    northwind  refused attempts, a tripwire that fired" -ForegroundColor DarkGray
 Write-Host "    Activity   one row per request, metadata only" -ForegroundColor DarkGray
 Write-Host ""
 Write-Host "  Verify the audit chain:" -ForegroundColor DarkGray

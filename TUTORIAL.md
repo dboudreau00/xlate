@@ -453,7 +453,7 @@ curl -s -X POST $XL/api/admin/accounts/acme/rotate \
 {"token":"xk_new…","side":"a","kind":"inbound"}
 ```
 
-The old token stops working immediately, so if you ran that, run the `export ATOK=` line from step 2 again. The audit trail records *which slot* rotated, never the value.
+The old token stops working immediately (whoever still sends it gets `401`, but does not trip the wire of the next step), so if you ran that, run the `export ATOK=` line from step 2 again. The audit trail records *which slot* rotated, never the value.
 
 ## 10. Watch the tripwire fire
 
@@ -507,12 +507,12 @@ In production set `-alert-webhook` and `-alert-secret` so a trip pages you, sign
 ```
 
 ```
-audit chain OK: 21 records, tail 5dc072ac0ffb…
+audit chain OK: 19 records, tail 5dc072ac0ffb…
 ```
 
 Now tamper with it — change any character in the middle of the file — and re-run:
 
-```sh
+```
 audit verification FAILED: line 7 (seq 7): record tampered — hash mismatch
 ```
 
@@ -531,7 +531,7 @@ grep -c 'psp-secret-credential-value' /tmp/xlate-demo/trail.jsonl   # 0
 grep -c 'P-777' /tmp/xlate-demo/trail.jsonl                          # 0
 ```
 
-This matters because translated traffic routinely carries payment identifiers and PII, and the trail is readable by anyone holding the admin token.
+This matters because translated traffic routinely carries payment identifiers and PII, and a trail is copied, shipped and read by more people than the traffic is.
 
 ## When things go wrong
 
@@ -540,13 +540,13 @@ Every error is `{"error": "...", "code": "..."}`. Branch on `code`, not on prose
 | You see | It means | Do this |
 |---|---|---|
 | `401 auth_invalid` | wrong inbound token for that side | check you're using A's token on `a2b`, B's on `b2a` |
-| `403 account_disabled` | account is off, or a tripwire froze it | re-enable it, then reset the tripwire |
+| `403 account_disabled` | account is off, or a tripwire froze it | re-enable it, which also arms the tripwire again |
 | `404 not_found` | no such account id | check the id in the URL |
 | `404 bad_direction` | path wasn't `a2b` or `b2a` | fix the URL |
 | `429 account_locked` | tripwire lockout | wait for `Retry-After`, or reset it |
 | `502 no_target` | destination side has no `target_url` | set it |
-| `502 upstream_failed` | the destination didn't answer | check the destination; detail is in xlate's log, never in the response |
-| `400 bad_json` | body wasn't exactly one JSON object | no arrays, no trailing bytes |
+| `502 upstream_failed` | the destination didn't answer | check the destination, which may have received the request; the reason is in the **Activity** view and on the trail, never in the response |
+| `400 bad_json` | body wasn't exactly one JSON object in UTF-8 | no trailing bytes, and an array only where the map addresses one |
 | `400 validation_failed` | admin document was rejected | read the `fields` array — it names each bad field |
 | `422 array_invalid` | a list the map addresses is too long, is not a list, or holds something that is not an object | the `fields` array names the path (`lines[1]`); fix the data, nothing was forwarded |
 | `409 already_exists` | that account id is taken | pick another, or `PUT` the existing one |
@@ -561,7 +561,7 @@ Every error is `{"error": "...", "code": "..."}`. Branch on `code`, not on prose
 
 Rejections are also written to the audit trail as `account.rejected` with the offending field **names** — so if a partner's integration script is looping on a typo, you can see it server-side. Values are never recorded: an unknown field is very often a misspelled credential field with a live credential in it.
 
-**"A date isn't converting."** Parse failures at request time fail open — the value forwards unchanged and a warning is counted. Check `X-Xlate-Warnings` on the response and the `warnings` count in `GET /api/admin/logs`. The usual cause is real data not matching the declared format. If a wrong value is worse than no message, set `"strict_transforms": true` on the account and such requests are refused with `422` instead.
+**"A date isn't converting."** Parse failures at request time fail open: the value forwards unchanged and a warning is counted. Check `X-Xlate-Warnings` on the response and the `warnings` count in `GET /api/admin/logs`. The usual cause is real data not matching the declared format. A time that comes out some hours off is right: a format without an offset is written in UTC. If a wrong value is worse than no message, set `"strict_transforms": true` on the account and such requests are refused with `422` instead.
 
 **"Which fields actually moved?"** `X-Xlate-Applied` counts both legs. For the full picture use the dry run (§3) — it shows the exact output without sending anything.
 
