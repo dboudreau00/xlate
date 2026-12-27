@@ -512,19 +512,39 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if len(tres.Failed) > 0 {
+	if query && acct.DropUnmapped {
+		// Translate has taken out of the payload what the map names. A parameter
+		// that is still there would be dropped, and a request without one of its
+		// filters asks for more than its sender meant: a DELETE for everything.
+		if err := unmappedParams(payload); err != nil {
+			entry.Status, entry.Err = http.StatusBadRequest, "query: parameter not mapped"
+			writeValidationError(w, err)
+			return
+		}
+	}
+	if len(tres.Failed) > 0 || (query && len(tres.Blocked) > 0) {
 		// Strict mode: nothing is forwarded. The sender is told which of its
 		// own fields could not be converted. Never the destination's names
 		// and never a value; the trail gets names only, like every record.
-		entry.Status = http.StatusUnprocessableEntity
+		//
+		// A parameter that cannot go where the map says would travel on under
+		// the name its sender gave it. In a query that is refused as well.
+		reason, paths := "transform", tres.Failed
+		msg, why := "one or more fields could not be converted to the destination's format", "value does not match its declared format"
 		entry.Err = "strict: transform refused"
+		if len(paths) == 0 {
+			reason, paths = "blocked", tres.Blocked
+			msg, why = "one or more parameters could not be placed as mapped", "another parameter is where the map puts this one"
+			entry.Err = "query: parameter blocked"
+		}
+		entry.Status = http.StatusUnprocessableEntity
 		s.auditEmit("account:"+id, "ingest.rejected", map[string]any{
-			"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": "transform", "fields": boundedPaths(tres.Failed),
+			"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": reason, "fields": boundedPaths(paths),
 		})
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"error":  "one or more fields could not be converted to the destination's format",
+			"error":  msg,
 			"code":   "transform_failed",
-			"fields": transformFieldErrors(tres.Failed),
+			"fields": pathErrors(paths, why),
 		})
 		return
 	}
@@ -1470,13 +1490,13 @@ func boundedPaths(paths []string) []string {
 	return out
 }
 
-// transformFieldErrors reports strict-mode failures in the same shape as
-// every other field-level error.
-func transformFieldErrors(paths []string) []FieldError {
+// pathErrors reports paths that share one problem in the same shape as every
+// other field-level error.
+func pathErrors(paths []string, why string) []FieldError {
 	bounded := boundedPaths(paths)
 	out := make([]FieldError, len(bounded))
 	for i, p := range bounded {
-		out[i] = FieldError{Field: p, Message: "value does not match its declared format"}
+		out[i] = FieldError{Field: p, Message: why}
 	}
 	return out
 }

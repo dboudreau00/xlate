@@ -294,6 +294,28 @@ func TestWithQueryRefusesWhatTheTargetFixes(t *testing.T) {
 
 // The caller contributes encoded parameters and nothing else: no value can
 // change the scheme, host, path, userinfo or fragment the operator set.
+func TestSameParam(t *testing.T) {
+	for name, same := range map[string]bool{
+		"tenant_id": true, "TENANT_ID": true, "tenant.id": true, "tenant id": true, " tenant_id": true, "tenant[id": true,
+		"tenant_id[]": true, "tenant_id[x]": true, "tenant_id\x00x": true, "tenant-id": true, "tenantId": true,
+		"tenant": false, "tenant_idx": false, "id": false, "tenant_name": false, "ténant_id": false, "": false, "_": false,
+	} {
+		if sameParam(name, "tenant_id") != same {
+			t.Errorf("%q: want %v", name, same)
+		}
+	}
+	// What the target fixes may be one entry of a list. PHP keeps it beside
+	// another entry, but not beside a value for the whole list.
+	for name, same := range map[string]bool{
+		"scope": true, " scope": true, "SCOPE": true, "scope[tenant]": true, "scope[tenant][]": true, "scope_tenant": true,
+		"scope[other]": false, "scopes": false, "tenant": false,
+	} {
+		if sameParam(name, "scope[tenant]") != same {
+			t.Errorf("%q beside scope[tenant]: want %v", name, same)
+		}
+	}
+}
+
 func TestWithQueryCannotMoveTheDestination(t *testing.T) {
 	hostile := []string{
 		"https://evil.example/#frag?y=1", "@evil.example", "../../admin", "/..%2f..", "\r\nHost: evil",
