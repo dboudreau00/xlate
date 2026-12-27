@@ -51,6 +51,11 @@ type Server struct {
 	adminSeen   map[string]time.Time
 }
 
+// upstreamPing is how long an HTTP/2 connection to a destination may be silent
+// before it is asked for a sign of life, and how long that may take. A test
+// shortens it.
+var upstreamPing = 15 * time.Second
+
 func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, adminHTML []byte) *Server {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -69,6 +74,12 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
 		ForceAttemptHTTP2:   true,
+		// HTTP/2 puts every request to a destination on one connection. When its
+		// other end goes away without a word (a failover, a firewall that forgot
+		// the flow) nothing tells, and each request waits out its timeout on it
+		// until the system gives up, after about 15 minutes. So a silent one is
+		// asked, and replaced if it does not answer.
+		HTTP2: &http.HTTP2Config{SendPingTimeout: upstreamPing, PingTimeout: upstreamPing},
 	}
 	return &Server{
 		store:      store,
@@ -548,13 +559,27 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	// Correlation headers pass through untouched (validated above).
 	for _, h := range correlationHeaders {
-		if v := r.Header.Get(h); v != "" {
-			req.Header.Set(h, v)
+		v := r.Header.Get(h)
+		if v == "" {
+			continue
 		}
+		if h == idempotencyKey {
+			// net/http takes a request with this header for one it may send
+			// again by itself, once for every idle connection that breaks before
+			// an answer. The destination acts each time, and one record shows
+			// for all of them. It knows the header by this spelling only, and to
+			// whoever receives it the letter case means nothing.
+			h = strings.ToLower(h)
+		}
+		req.Header[h] = []string{v}
 	}
 
 	disarmWrite(w) // the destination may take longer than writeTimeout
 	resp, err := s.client.Do(req)
+	if err != nil && r.Context().Err() != nil {
+		s.hungUp(w, &entry, id, dirStr, method)
+		return
+	}
 	if err != nil {
 		// Detail goes to activity/audit logs only; the caller is the
 		// opposite party and does not need our internal topology.
@@ -587,6 +612,10 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, s.maxBody+1))
+	if err != nil && r.Context().Err() != nil {
+		s.hungUp(w, &entry, id, dirStr, method)
+		return
+	}
 	if err != nil {
 		unusable("read", "upstream_read", "error reading upstream response")
 		return
@@ -673,6 +702,22 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	})
 	w.WriteHeader(resp.StatusCode)
 	_, _ = pacedWriter{w}.Write(outResp)
+}
+
+// statusHungUp is how the activity log shows a request whose caller did not
+// wait for the answer. It is the number nginx uses for it.
+const statusHungUp = 499
+
+// hungUp records a forward that ended because its caller went away. The
+// destination has the request and may have acted on it. It is not at fault, so
+// this must not count as one of its failures. What is written reaches only a
+// caller that closed its sending side and still listens.
+func (s *Server) hungUp(w http.ResponseWriter, entry *LogEntry, id, dir, method string) {
+	entry.Status, entry.Err = statusHungUp, "the caller hung up"
+	s.auditEmit("account:"+id, "ingest.error", map[string]any{
+		"account": id, "dir": dir, "method": method, "kind": "caller_gone",
+	})
+	jsonErrorCode(w, http.StatusBadGateway, "upstream_failed", "upstream request failed")
 }
 
 // onTrip runs the tripwire procedure: audit first (fsynced), then alert,

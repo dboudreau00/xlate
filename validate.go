@@ -756,4 +756,6 @@ func validateCorrelationHeaders(r *http.Request) error {
 	return nil
 }
 
-var correlationHeaders = []string{"Idempotency-Key", "X-Request-Id"}
+const idempotencyKey = "Idempotency-Key"
+
+var correlationHeaders = []string{idempotencyKey, "X-Request-Id"}
