@@ -157,6 +157,9 @@ func (a *Account) timeout() time.Duration {
 	return time.Duration(t) * time.Second
 }
 
+// stateVersion is the only version of the document there has been.
+const stateVersion = 1
+
 // State is the on-disk document. Versioned so future migrations have a
 // hook to key off.
 type State struct {
@@ -172,8 +175,14 @@ type Store struct {
 	state State
 }
 
+// OpenStore reads the state file. A document xlate cannot have written is an
+// error: coming up without the accounts, or with one of two that share an id,
+// refuses live traffic or serves it wrongly, and the next save makes it last.
 func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path, state: State{Version: 1}}
+	// A save puts a new file in place of the old one. In place of a link, it
+	// would leave the file the link leads to behind, credentials included.
+	path = followLinks(path)
+	s := &Store{path: path, state: State{Version: stateVersion}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil // first run; file materializes on first write
@@ -185,13 +194,62 @@ func OpenStore(path string) (*Store, error) {
 	if err := json.Unmarshal(b, &s.state); err != nil {
 		return nil, fmt.Errorf("parse state %s: %w", path, err)
 	}
+	if err := s.state.check(); err != nil {
+		return nil, fmt.Errorf("parse state %s: %w; restore a backup, or move the file away to start without accounts", path, err)
+	}
 	return s, nil
+}
+
+// check refuses a document that parsed but is not a state file. An account that
+// breaks a rule is only warned about: the rule may be younger than the account,
+// which has been serving traffic, and it is applied when the account is saved.
+func (st *State) check() error {
+	switch {
+	case st.Accounts == nil:
+		return errors.New("it has no list of accounts")
+	case st.Version > stateVersion:
+		return fmt.Errorf("it has version %d, from a newer xlate; this one knows version %d", st.Version, stateVersion)
+	}
+	seen := map[string]bool{}
+	for i, a := range st.Accounts {
+		if a == nil {
+			return fmt.Errorf("accounts[%d] is null", i)
+		}
+		if seen[a.ID] {
+			return fmt.Errorf("two accounts have the id %q", a.ID)
+		}
+		seen[a.ID] = true
+		c := a.clone()
+		applyDefaults(c)
+		var ve ValidationErrors
+		if errors.As(validateAccount(c), &ve) {
+			log.Printf("WARNING: account %q would not be accepted today and has to be corrected when it is next saved: %v", safeLogValue(a.ID, maxAccountIDLen), ve.FieldNames())
+		}
+	}
+	return nil
+}
+
+// followLinks returns the file that path leads to, whether it is there yet or
+// not. Only the last part of the path matters: a file is replaced inside its
+// directory, however that is reached.
+func followLinks(path string) string {
+	for range 40 { // as many as Linux follows
+		to, err := os.Readlink(path)
+		if err != nil {
+			break // not a link
+		}
+		if !filepath.IsAbs(to) {
+			to = filepath.Join(filepath.Dir(path), to)
+		}
+		path = to
+	}
+	return path
 }
 
 // ownerOnly takes away the access that group and others have to a file xlate
 // keeps. Both files are created 0600, but one put back from a backup has
 // whatever mode the copy had, and nothing else would ever change the trail's.
-// Only regular files: -audit may name a device. Windows has no such bits.
+// Only a regular file is changed, never a device. Windows has no such bits.
 func ownerOnly(path string) {
 	if runtime.GOOS == "windows" {
 		return
@@ -226,7 +284,10 @@ func (s *Store) persistLocked() error {
 		}
 	}
 	tmp := s.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	// One left by a crash, or put there, may be readable by others. Written over
+	// it would keep that mode, and the rename would give it to the state file.
+	_ = os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

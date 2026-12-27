@@ -5,6 +5,8 @@
 *.state.json
 *.state.json.tmp
 *.audit.jsonl
+*.audit.jsonl.gz
+*.lock
 *.env
 *.zip
 *.exe

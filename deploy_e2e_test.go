@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +54,11 @@ func TestMisconfiguredFirstStartIsRefused(t *testing.T) {
 			t.Errorf("-max-body %s: %s", size, out)
 		}
 	}
+	for _, notAFile := range []string{dir, os.DevNull} {
+		if out = runOnce(t, nil, append(own, "-audit", notAFile)...); !strings.Contains(out, "is not a regular file") {
+			t.Errorf("-audit %s: %s", notAFile, out)
+		}
+	}
 	missing := filepath.Join(dir, "missing.pem")
 	out = runOnce(t, nil, append(own, "-tls-cert", missing, "-tls-key", missing)...)
 	if !strings.Contains(out, "tls:") {
@@ -83,6 +89,35 @@ func TestSecondInstanceLeavesTheTrailAlone(t *testing.T) {
 	b, err := exec.Command(binary(t), "-verify-audit", in.auditPath).CombinedOutput()
 	if err != nil {
 		t.Errorf("the trail no longer verifies: %s", b)
+	}
+}
+
+// The same mistake on another port. The second copy used to start, save its own
+// idea of the accounts over the first one's and write into its trail.
+func TestSecondInstanceOnAnotherPortIsRefused(t *testing.T) {
+	in := start(t)
+	mkAccount(t, in, map[string]any{"id": "x"})
+	other := func(name string) string { return filepath.Join(in.dir, name) }
+	for name, files := range map[string][2]string{
+		"both files":     {in.statePath, in.auditPath},
+		"only the state": {in.statePath, other("other.jsonl")},
+		"only the trail": {other("other.json"), in.auditPath},
+	} {
+		out := runOnce(t, nil, "-listen", "127.0.0.1:0", "-state", files[0], "-audit", files[1], "-admin-token", adminTok)
+		if !strings.Contains(out, "is in use by another xlate") {
+			t.Errorf("%s in common: %s", name, out)
+		}
+	}
+	mkAccount(t, in, map[string]any{"id": "y"})
+	if b, err := exec.Command(binary(t), "-verify-audit", in.auditPath).CombinedOutput(); err != nil {
+		t.Errorf("the trail no longer verifies: %s", b)
+	}
+
+	// Killed, not stopped: the next start needs no cleaning up first.
+	in.stop()
+	again := start(t, "-state", in.statePath, "-audit", in.auditPath)
+	if st, _, b := do(t, "GET", again.base+"/healthz", "", nil, nil); st != 200 || decode(t, b)["accounts"].(json.Number).String() != "2" {
+		t.Errorf("after a kill and a start: %d %s", st, b)
 	}
 }
 

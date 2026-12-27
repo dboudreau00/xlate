@@ -173,6 +173,11 @@ func main() {
 		log.Fatalf("listen: %v", err)
 	}
 
+	// On another port the same mistake gets this far, and stops here.
+	if err := claimFiles(*statePath, *auditPath); err != nil {
+		log.Fatal(err)
+	}
+
 	store, err := OpenStore(*statePath)
 	if err != nil {
 		log.Fatalf("state: %v", err)
