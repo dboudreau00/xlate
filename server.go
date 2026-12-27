@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,13 +39,13 @@ type Server struct {
 	adminHTML  []byte
 	work       workSlots
 
-	// Admin-plane denials are audited coalesced: one record opens a
-	// window, repeats inside it are counted and reported when the next
-	// denial closes it. Uncoalesced, a flood of bad admin tokens would
-	// grow the trail (and fsync) once per probe.
-	adminDeniedMu    sync.Mutex
-	adminDeniedUntil time.Time
-	adminDeniedHeld  int
+	// Admin-plane denials are audited coalesced, per source address: one
+	// record opens a window, repeats inside it are counted, and the count is
+	// written once the window is over (see noteAdminDenied). Uncoalesced, a
+	// flood of bad admin tokens would grow the trail (and fsync) once per
+	// probe; one window for everybody let one address hide behind another.
+	adminDeniedMu sync.Mutex
+	adminDenied   map[string]*deniedWindow
 
 	// Accepted admin requests are coalesced too, per source address: the
 	// address, and until when it needs no further record.
@@ -83,17 +84,18 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		HTTP2: &http.HTTP2Config{SendPingTimeout: upstreamPing, PingTimeout: upstreamPing},
 	}
 	return &Server{
-		store:      store,
-		logs:       logs,
-		limiter:    NewRateLimiter(),
-		schemas:    NewSchemaStore(),
-		stats:      NewStats(),
-		adminSeen:  map[string]time.Time{},
-		adminToken: adminToken,
-		maxBody:    maxBody,
-		startedAt:  time.Now(),
-		adminHTML:  adminHTML,
-		work:       newWorkSlots(),
+		store:       store,
+		logs:        logs,
+		limiter:     NewRateLimiter(),
+		schemas:     NewSchemaStore(),
+		stats:       NewStats(),
+		adminSeen:   map[string]time.Time{},
+		adminDenied: map[string]*deniedWindow{},
+		adminToken:  adminToken,
+		maxBody:     maxBody,
+		startedAt:   time.Now(),
+		adminHTML:   adminHTML,
+		work:        newWorkSlots(),
 		client: &http.Client{
 			Transport: transport,
 			// Never follow redirects on forwarded requests; hand the 3xx
@@ -241,11 +243,14 @@ func (s *Server) recovered(next http.Handler) http.Handler {
 }
 
 // auditEmit shields the data plane from audit I/O failures: they are
-// loud in the server log but never fail a request.
-func (s *Server) auditEmit(actor, event string, detail map[string]any) {
-	if err := s.audit.Emit(actor, event, detail); err != nil {
+// loud in the server log but never fail a request. It reports whether the
+// record was written.
+func (s *Server) auditEmit(actor, event string, detail map[string]any) bool {
+	err := s.audit.Emit(actor, event, detail)
+	if err != nil {
 		log.Printf("AUDIT WRITE FAILED (%s): %v", event, err)
 	}
+	return err == nil
 }
 
 // auditRejected records an admin mutation that was refused, and answers
@@ -306,6 +311,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		entry.LatencyMs = time.Since(start).Milliseconds()
 		s.logs.Add(entry)
 		s.stats.Record(entry)
+		if entry.AccountKnown && !s.store.Has(id) {
+			// Deleted while this was in flight. The delete has cleared the
+			// counters already, or is about to; asked in this order, one of the
+			// two sees the other's work.
+			s.stats.Forget(id)
+		}
 	}()
 
 	ip := s.clientIP(r)
@@ -363,11 +374,28 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if from.InboundToken == "" || !tokenEqual(bearerFrom(r), from.InboundToken) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="xlate"`)
 		fail(http.StatusUnauthorized, "auth_invalid", "invalid token")
-		s.auditEmit("account:"+id, "ingest.denied", map[string]any{
-			"account": id, "dir": dirStr, "method": method, "ip": ip,
-		})
-		if info := s.trip.RecordDenied(id, ip); info != nil {
-			s.onTrip(info)
+		detail := map[string]any{"account": id, "dir": dirStr, "method": method, "ip": ip}
+		side := "a"
+		if dir == BtoA {
+			side = "b"
+		}
+		var trip *TripInfo
+		if s.store.Retired(id, side, bearerFrom(r)) {
+			// The token from before the last rotation. A partner that has not
+			// changed over yet is not guessing, and counting it would lock the
+			// account for both sides every time a token in use is rotated.
+			detail["reason"] = "retired_token"
+		} else if trip = s.trip.RecordDenied(id, ip); !s.store.Has(id) {
+			// Deleted meanwhile: an account made later under the same id must
+			// not begin with somebody else's refusals.
+			s.trip.Reset(id)
+			trip = nil
+		}
+		// Counted first, written second. The write waits for the disk, and every
+		// guess that arrived in the meantime used to get past the gate.
+		s.auditEmit("account:"+id, "ingest.denied", detail)
+		if trip != nil {
+			s.onTrip(trip)
 		}
 		return
 	}
@@ -820,11 +848,16 @@ func (s *Server) onTrip(info *TripInfo) {
 		Status: http.StatusTooManyRequests,
 		Err:    fmt.Sprintf("tripwire: %d refused attempts in %s (mode %s)", info.Count, s.trip.Window, action),
 	})
+	taken := map[string]string{"lock": "ingest locked", "freeze": "account disabled", "alert": "none"}[action]
 	if action == "freeze" {
 		// Only the flag is written. The request's copy of the account
 		// predates its own fsyncs and any admin rotate or edit since.
 		if err := s.store.SetEnabled(info.Account, false); err != nil {
-			log.Printf("tripwire freeze failed for %s: %v", info.Account, err)
+			// The account has to be closed all the same, and whoever gets the
+			// alert must not be told that it is frozen.
+			s.trip.Lock(info.Account)
+			taken = "account could not be disabled; ingest locked instead"
+			log.Printf("tripwire freeze failed for %s, locked instead: %v", info.Account, err)
 			s.auditEmit("system", "tripwire.freeze_failed", map[string]any{"account": info.Account, "err": err.Error()})
 		} else {
 			s.auditEmit("system", "account.frozen", map[string]any{"account": info.Account, "by": "tripwire"})
@@ -838,8 +871,8 @@ func (s *Server) onTrip(info *TripInfo) {
 		"count":        info.Count,
 		"window_sec":   int(s.trip.Window.Seconds()),
 		"mode":         action,
-		"action_taken": map[string]string{"lock": "ingest locked", "freeze": "account disabled", "alert": "none"}[action],
-		"lock_sec":     int(s.trip.LockFor.Seconds()),
+		"action_taken": taken,
+		"lock_sec":     int(s.trip.lockFor().Seconds()),
 		"first_at":     info.FirstAt.UTC().Format(time.RFC3339),
 		"last_at":      info.LastAt.UTC().Format(time.RFC3339),
 		"top_ips":      info.TopIPs,
@@ -930,6 +963,11 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		writeStoreError(w, err)
 		return
+	}
+	if out.Enabled && slices.Contains(changed, "enabled") {
+		// After a freeze this is what brings the account back, and it has to
+		// bring its tripwire back as well.
+		s.trip.Rearm(out.ID)
 	}
 	detail := accountDetail(out)
 	detail["changed"] = changed
@@ -1221,6 +1259,7 @@ func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		s.noteAdminAccess(r)
+		s.settleDenied(time.Now())
 		h(w, r)
 	}
 }
@@ -1252,26 +1291,95 @@ func (s *Server) noteAdminAccess(r *http.Request) {
 	}
 	s.adminSeen[ip] = now.Add(adminAccessWindow)
 	s.adminSeenMu.Unlock()
-	s.auditEmit("admin", "admin.access", map[string]any{"ip": ip})
+	if !s.auditEmit("admin", "admin.access", map[string]any{"ip": ip}) {
+		// Not on the trail, so not seen. (Set before the write, so that two
+		// requests at once leave one record.)
+		s.adminSeenMu.Lock()
+		delete(s.adminSeen, ip)
+		s.adminSeenMu.Unlock()
+	}
+}
+
+const adminDeniedWindow = 10 * time.Second
+
+// manyAddresses stands for every address past the first maxAdminSeen that send
+// bad admin tokens at the same time.
+const manyAddresses = "(many)"
+
+// deniedWindow counts the denials of one address that got no record.
+type deniedWindow struct {
+	until time.Time
+	held  int
+}
+
+// endDenied takes out the windows that are over by now and returns what they
+// held, by address.
+func (s *Server) endDenied(now time.Time) map[string]int {
+	held := map[string]int{}
+	for ip, d := range s.adminDenied {
+		if !now.Before(d.until) {
+			if d.held > 0 {
+				held[ip] = d.held
+			}
+			delete(s.adminDenied, ip)
+		}
+	}
+	return held
+}
+
+// recordHeld writes down denials whose address has gone quiet since, in one
+// record however many addresses there are.
+func (s *Server) recordHeld(held map[string]int) {
+	if len(held) == 0 {
+		return
+	}
+	total := 0
+	for _, n := range held {
+		total += n
+	}
+	s.auditEmit("admin", "admin.denied", map[string]any{"suppressed": total, "top_ips": topIPs(held, maxLoggedFields)})
+}
+
+// settleDenied writes down what the windows held that are over by now. A process
+// about to end gives a time when they all are.
+func (s *Server) settleDenied(now time.Time) {
+	s.adminDeniedMu.Lock()
+	held := s.endDenied(now)
+	s.adminDeniedMu.Unlock()
+	s.recordHeld(held)
 }
 
 // noteAdminDenied records a failed admin authentication. The data plane
-// audits every denial; the admin plane coalesces to one record per 10s
-// window (with a suppressed count) because the admin token is a single
-// credential — per-attempt records add flood surface, not signal.
+// audits every denial; the admin plane coalesces to one record per address and
+// 10s window because the admin token is a single credential: per-attempt
+// records add flood surface, not signal. The ones held back are counted, and
+// once the window is over the count goes out with the next record of that
+// address, or with whatever else happens next on the admin plane.
 func (s *Server) noteAdminDenied(r *http.Request) {
 	ip := s.clientIP(r)
-	s.adminDeniedMu.Lock()
 	now := time.Now()
-	if now.Before(s.adminDeniedUntil) {
-		s.adminDeniedHeld++
-		s.adminDeniedMu.Unlock()
+	s.adminDeniedMu.Lock()
+	d := s.adminDenied[ip]
+	var over map[string]int
+	if d == nil || !now.Before(d.until) {
+		over = s.endDenied(now)
+		if d = nil; len(s.adminDenied) >= maxAdminSeen {
+			ip = manyAddresses
+			d = s.adminDenied[ip]
+		}
+	}
+	if d != nil {
+		d.held++
+	} else {
+		s.adminDenied[ip] = &deniedWindow{until: now.Add(adminDeniedWindow)}
+	}
+	s.adminDeniedMu.Unlock()
+	held := over[ip]
+	delete(over, ip)
+	s.recordHeld(over)
+	if d != nil {
 		return
 	}
-	held := s.adminDeniedHeld
-	s.adminDeniedHeld = 0
-	s.adminDeniedUntil = now.Add(10 * time.Second)
-	s.adminDeniedMu.Unlock()
 
 	// The path is client-controlled and %0A survives URL decoding, so it
 	// is neutralised before it reaches the process log.

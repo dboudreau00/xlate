@@ -76,7 +76,7 @@ func main() {
 
 		tripThreshold = flag.Int("trip-threshold", 5, "refused attempts tolerated per account; the tripwire fires when exceeded")
 		tripWindow    = flag.Duration("trip-window", 5*time.Minute, "sliding window for counting refused attempts")
-		tripLock      = flag.Duration("trip-lock", 15*time.Minute, "lockout duration in mode=lock")
+		tripLock      = flag.Duration("trip-lock", defaultTripLock, "lockout duration in mode=lock, and in mode=freeze if an account cannot be saved as disabled")
 		tripMode      = flag.String("trip-mode", "lock", "tripwire action: lock | freeze | alert")
 
 		trustProxy  = flag.Bool("trust-proxy", false, "trust the first X-Forwarded-For hop for client IPs (only behind a proxy that strips it)")
@@ -220,7 +220,7 @@ func main() {
 		log.Printf("admin token (generated for this run — pin it with -admin-token or XLATE_ADMIN_TOKEN):")
 		log.Printf("  %s", token)
 	}
-	_ = audit.Emit("system", "server.start", map[string]any{
+	srv.auditEmit("system", "server.start", map[string]any{
 		"version": version, "listen": *listen, "accounts": store.Count(),
 		"trip_mode": *tripMode, "trip_threshold": *tripThreshold,
 	})
@@ -241,8 +241,14 @@ func main() {
 		if err := hs.Shutdown(ctx); err != nil {
 			log.Printf("shutdown: drain window expired with requests still in flight: %v", err)
 		}
-		_ = audit.Emit("system", "server.stop", map[string]any{"version": version})
-		_ = audit.Close()
+		if !srv.alerter.Wait(alertDrain) {
+			log.Printf("shutdown: an alert is still on its way after %s; what becomes of it is not on the trail", alertDrain)
+		}
+		srv.settleDenied(time.Now().Add(adminDeniedWindow))
+		srv.auditEmit("system", "server.stop", map[string]any{"version": version})
+		if err := audit.Close(); err != nil {
+			log.Printf("audit: %v", err)
+		}
 		close(done)
 	}()
 
@@ -256,6 +262,10 @@ func main() {
 	}
 	<-done
 }
+
+// alertDrain is how long a stop waits for alerts that are being delivered. Two
+// attempts at five seconds and the pause between them fit.
+const alertDrain = 15 * time.Second
 
 // checkAuditPath refuses, at startup, a trail that is there and is not a file. A
 // trail has to be read back and synced: a pipe hung the start for ever, and

@@ -303,6 +303,20 @@ func TestAuditChainWithStructuredDetail(t *testing.T) {
 
 // --- tripwire -----------------------------------------------------------
 
+// age makes everything the tripwire knows about an account d older, which is
+// what waiting for d would do, whatever else the machine is busy with.
+func age(tw *Tripwire, account string, d time.Duration) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	st := tw.m[account]
+	for i := range st.times {
+		st.times[i] = st.times[i].Add(-d)
+	}
+	if !st.lockedUntil.IsZero() {
+		st.lockedUntil = st.lockedUntil.Add(-d)
+	}
+}
+
 func TestTripwireTripLockRearmReset(t *testing.T) {
 	tw := NewTripwire(5, time.Minute, 30*time.Millisecond, "lock")
 

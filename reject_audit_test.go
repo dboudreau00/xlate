@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -179,6 +180,116 @@ func TestAdminAccessIsRecordedOncePerAddressAndWindow(t *testing.T) {
 
 	if trail := strictTrail(t, srv); strings.Contains(trail, testAdminToken) {
 		t.Error("the token is on the trail")
+	}
+}
+
+// Marked as seen before its record was written, an address whose record failed
+// left none for ten minutes after the disk was back.
+func TestAdminAccessCountsOnlyWhenItIsWritten(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	works := srv.audit.syncFn
+	srv.audit.syncFn = func() error { return io.ErrShortWrite }
+	admin(t, ts, "GET", "/api/admin/accounts", nil)
+	srv.audit.syncFn = works
+	srv.adminSeenMu.Lock()
+	seen := len(srv.adminSeen)
+	srv.adminSeenMu.Unlock()
+	if seen != 0 {
+		t.Error("an address counts as recorded although its record failed")
+	}
+	admin(t, ts, "GET", "/api/admin/accounts", nil)
+	admin(t, ts, "GET", "/api/admin/accounts", nil)
+	if n := len(mtTrail(t, srv, "admin.access")); n != 2 {
+		t.Errorf("%d records, want the one that failed to sync and one more", n)
+	}
+}
+
+// One window for everybody let an address guess behind another one's back: only
+// the first address in each ten seconds was written down, and the count of the
+// rest only if somebody failed again later.
+func TestAdminDenialsAreCountedPerAddress(t *testing.T) {
+	var srv *Server
+	logs := captureLog(t)
+	ts := newAPI(t, func(s *Server) { srv, s.trustProxy = s, true })
+	from := func(token, ip string, times int) {
+		t.Helper()
+		for range times {
+			call(t, ts, "GET", "/api/admin/accounts", token, nil, map[string]string{"X-Forwarded-For": ip})
+		}
+	}
+	records := func() (out []string) {
+		for _, d := range mtTrail(t, srv, "admin.denied") {
+			out = append(out, fmt.Sprint(d["ip"], " ", d["suppressed"], " ", d["top_ips"]))
+		}
+		return out
+	}
+	expect := func(want ...string) {
+		t.Helper()
+		if got := records(); !slices.Equal(got, want) {
+			t.Errorf("records\n got %q\nwant %q", got, want)
+		}
+	}
+	over := func(ip string) {
+		srv.adminDeniedMu.Lock()
+		srv.adminDenied[ip].until = time.Now()
+		srv.adminDeniedMu.Unlock()
+	}
+
+	from(wrongToken, "192.0.2.2", 1)
+	from(wrongToken, "192.0.2.3", 30)
+	from(wrongToken, "192.0.2.2", 1)
+	first := []string{"192.0.2.2 <nil> <nil>", "192.0.2.3 <nil> <nil>"}
+	expect(first...)
+	if n := strings.Count(logs.String(), "admin auth denied"); n != 2 || !strings.Contains(logs.String(), "192.0.2.3") {
+		t.Errorf("%d lines in the log, want one for each address:\n%s", n, logs.String())
+	}
+
+	// The next record of an address carries what its last window held back.
+	over("192.0.2.3")
+	from(wrongToken, "192.0.2.3", 5)
+	second := append(first, "192.0.2.3 29 <nil>")
+	expect(second...)
+	// One that has gone quiet is settled by whatever comes next.
+	over("192.0.2.3")
+	from(testAdminToken, "192.0.2.9", 1)
+	third := append(second, "<nil> 4 [map[count:4 ip:192.0.2.3]]")
+	expect(third...)
+	// And by the end of the process.
+	srv.settleDenied(time.Now().Add(adminDeniedWindow))
+	expect(append(third, "<nil> 1 [map[count:1 ip:192.0.2.2]]")...)
+	srv.settleDenied(time.Now().Add(adminDeniedWindow))
+	fourth := append(third, "<nil> 1 [map[count:1 ip:192.0.2.2]]")
+	expect(fourth...)
+	// Another address that is refused settles it as well.
+	from(wrongToken, "192.0.2.3", 3)
+	over("192.0.2.3")
+	from(wrongToken, "192.0.2.4", 1)
+	expect(append(fourth, "192.0.2.3 <nil> <nil>", "<nil> 2 [map[count:2 ip:192.0.2.3]]", "192.0.2.4 <nil> <nil>")...)
+}
+
+func TestAdminDenialsAreBounded(t *testing.T) {
+	captureLog(t)
+	s := &Server{adminDenied: map[string]*deniedWindow{}, audit: openGroupAudit(t)}
+	s.audit.syncFn = func() error { return nil }
+	r := httptest.NewRequest("GET", "/api/admin/accounts", nil)
+	const addresses = maxAdminSeen + 500
+	for i := range addresses {
+		r.RemoteAddr = fmt.Sprintf("10.0.%d.%d:4242", i/256, i%256)
+		s.noteAdminDenied(r)
+	}
+	if n := len(s.adminDenied); n != maxAdminSeen+1 {
+		t.Errorf("%d windows open, want %d and one for all the others", n, maxAdminSeen)
+	}
+	if n := strings.Count(readTrail(t, s.audit.f.Name()), "admin.denied"); n != maxAdminSeen+1 {
+		t.Errorf("%d records for %d addresses", n, addresses)
+	}
+	if held := s.adminDenied[manyAddresses].held; held != 499 {
+		t.Errorf("%d of the others counted, want 499", held)
+	}
+	s.settleDenied(time.Now().Add(adminDeniedWindow))
+	if len(s.adminDenied) != 0 || !strings.Contains(readTrail(t, s.audit.f.Name()), `"suppressed":499`) {
+		t.Error("the count of the others was not written down")
 	}
 }
 

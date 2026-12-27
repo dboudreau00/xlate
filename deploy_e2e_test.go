@@ -5,10 +5,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -139,4 +143,70 @@ func TestNoPayloadInTheRealProcessLog(t *testing.T) {
 	if out := in.log.String(); strings.Contains(out, "REVIEW") {
 		t.Errorf("payload in the process log:\n%s", out)
 	}
+}
+
+// A stop lets requests finish, then alerts, then writes down what was held back.
+// Its own record is the last one. Each is tried with nothing else to wait for,
+// or the wait for one would hide that nobody waits for the other.
+func TestAStopFinishesWhatIsUnderWay(t *testing.T) {
+	if isWindows() {
+		t.Skip("there is no SIGTERM to send")
+	}
+	stopped := func(t *testing.T, in *instance, want ...string) {
+		t.Helper()
+		if err := in.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		in.stopped = true
+		if err := in.cmd.Wait(); err != nil {
+			t.Errorf("exit: %v\n%s", err, in.log.String())
+		}
+		b, err := os.ReadFile(in.auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := strings.Index(string(b), `"event":"server.stop"`)
+		for _, what := range want {
+			if i := strings.Index(string(b), what); i < 0 || i > stop {
+				t.Errorf("%s is not on the trail before server.stop:\n%s", what, b)
+			}
+		}
+		if out, err := exec.Command(binary(t), "-verify-audit", in.auditPath).CombinedOutput(); err != nil {
+			t.Errorf("verify: %s", out)
+		}
+	}
+	arrived := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		arrived <- struct{}{}
+		time.Sleep(2 * time.Second)
+		answerJSON(w, `{"late":true}`)
+	}))
+	defer slow.Close()
+
+	t.Run("a request", func(t *testing.T) {
+		in := start(t)
+		acct := mkAccount(t, in, map[string]any{"id": "slow", "b": map[string]any{"target_url": slow.URL}})
+		answer := make(chan string, 1)
+		go func() {
+			defer close(answer) // do gives up when the connection breaks
+			st, _, b := do(t, "POST", in.base+"/t/slow/a2b", inboundToken(acct, "a"), `{}`, nil)
+			answer <- itoa(st) + " " + string(b)
+		}()
+		<-arrived
+		stopped(t, in, `"event":"ingest.ok"`)
+		if got := <-answer; got != `200 {"late":true}` {
+			t.Errorf("the request under way got %s", got)
+		}
+	})
+	t.Run("an alert, and denials that were held back", func(t *testing.T) {
+		in := start(t, "-trip-threshold", "0", "-alert-webhook", slow.URL)
+		mkAccount(t, in, map[string]any{"id": "attacked"})
+		for range 3 {
+			do(t, "GET", in.base+"/api/admin/accounts", "wrong", nil, nil)
+		}
+		do(t, "POST", in.base+"/t/attacked/a2b", "wrong", `{}`, nil)
+		<-arrived
+		stopped(t, in, `"event":"alert.sent"`, `"suppressed":2`)
+	})
 }

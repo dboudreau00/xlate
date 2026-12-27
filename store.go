@@ -2,6 +2,8 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -69,6 +71,10 @@ type Account struct {
 	// RateLimitPerMin caps how many requests each side may send per minute;
 	// zero is no limit. Left out of the document when off.
 	RateLimitPerMin int `json:"rate_limit_per_min,omitempty"`
+	// Frozen says that it was the tripwire that disabled the account, which is
+	// otherwise forgotten with a restart. Enabling the account clears it, and a
+	// client cannot set it.
+	Frozen bool `json:"frozen,omitempty"`
 	// DiscoverUntil time-boxes field discovery. While it is in the
 	// future, the shape of inbound payloads (paths and types, never
 	// values) is recorded so an operator can wire a map from what a
@@ -174,6 +180,10 @@ type Store struct {
 	mu    sync.RWMutex
 	path  string
 	state State
+
+	// retired is the hash of the inbound token each side had before its present
+	// one, by retiredKey. In memory only, so a restart forgets it.
+	retired map[string][sha256.Size]byte
 }
 
 // OpenStore reads the state file. A document xlate cannot have written is an
@@ -183,7 +193,7 @@ func OpenStore(path string) (*Store, error) {
 	// A save puts a new file in place of the old one. In place of a link, it
 	// would leave the file the link leads to behind, credentials included.
 	path = followLinks(path)
-	s := &Store{path: path, state: State{Version: stateVersion}}
+	s := &Store{path: path, state: State{Version: stateVersion}, retired: map[string][sha256.Size]byte{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil // first run; file materializes on first write
@@ -384,6 +394,15 @@ func (s *Store) Get(id string) (*Account, bool) {
 	return nil, false
 }
 
+// Has reports whether the account exists, without copying it. A request in
+// flight asks, so that what it notes at its end does not outlive a delete.
+func (s *Store) Has(id string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, a := s.findLocked(id)
+	return a != nil
+}
+
 func (s *Store) findLocked(id string) (int, *Account) {
 	for i, a := range s.state.Accounts {
 		if a.ID == id {
@@ -413,6 +432,7 @@ func (s *Store) Create(input *accountInput) (*Account, error) {
 	now := time.Now().UTC()
 	in.CreatedAt, in.UpdatedAt = now, now
 	in.DiscoverUntil = nil // opened only through SetDiscoverUntil
+	in.Frozen = false      // set only by SetEnabled
 	prev := s.snapshotLocked()
 	s.state.Accounts = append(s.state.Accounts, in.clone())
 	if err := s.persistOrRollbackLocked(prev); err != nil {
@@ -451,11 +471,13 @@ func (s *Store) Update(input *accountInput) (*Account, []string, error) {
 	// that saves the document it loaded earlier would otherwise close a window
 	// opened since, or reopen one that was closed, with nothing on the trail.
 	in.DiscoverUntil = cur.DiscoverUntil
+	in.Frozen = cur.Frozen && !in.Enabled
 	prev := s.snapshotLocked()
 	s.state.Accounts[i] = in.clone()
 	if err := s.persistOrRollbackLocked(prev); err != nil {
 		return nil, nil, err
 	}
+	s.retireLocked(cur, in)
 	return in.clone(), changedSettings(cur, in), nil
 }
 
@@ -488,6 +510,31 @@ func changedSettings(was, now *Account) []string {
 	return out
 }
 
+func retiredKey(id, side string) string { return id + "/" + side }
+
+// retireLocked remembers the inbound tokens an account has just lost.
+func (s *Store) retireLocked(was, now *Account) {
+	for _, t := range []struct{ side, was, now string }{
+		{"a", was.A.InboundToken, now.A.InboundToken},
+		{"b", was.B.InboundToken, now.B.InboundToken},
+	} {
+		if t.was != "" && t.was != t.now {
+			s.retired[retiredKey(now.ID, t.side)] = sha256.Sum256([]byte(t.was))
+		}
+	}
+}
+
+// Retired reports whether tok is the inbound token this side had until it was
+// last replaced. Whoever still sends that has not been told yet or has not
+// changed over: it is no guess, and it opens nothing.
+func (s *Store) Retired(id, side, tok string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	was, ok := s.retired[retiredKey(id, side)]
+	got := sha256.Sum256([]byte(tok))
+	return ok && subtle.ConstantTimeCompare(was[:], got[:]) == 1
+}
+
 func (s *Store) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -497,7 +544,12 @@ func (s *Store) Delete(id string) error {
 	}
 	prev := s.snapshotLocked()
 	s.state.Accounts = append(s.state.Accounts[:i], s.state.Accounts[i+1:]...)
-	return s.persistOrRollbackLocked(prev)
+	if err := s.persistOrRollbackLocked(prev); err != nil {
+		return err
+	}
+	delete(s.retired, retiredKey(id, "a"))
+	delete(s.retired, retiredKey(id, "b"))
+	return nil
 }
 
 // Rotate replaces one token (side "a"|"b", kind "inbound"|"outbound")
@@ -533,11 +585,13 @@ func (s *Store) Rotate(id, side, kind string) (string, error) {
 		*cur = *before
 		return "", err
 	}
+	s.retireLocked(before, cur)
 	return tok, nil
 }
 
-// SetEnabled persists only the enabled flag of the stored account. The
-// tripwire freeze uses it instead of Update because the account it holds
+// SetEnabled persists only the enabled flag of the stored account, and that it
+// was not an admin who set it. The tripwire freeze uses it instead of Update
+// because the account it holds
 // was loaded when the request began: writing that copy back would undo any
 // rotation or edit an admin made since, and restore a token that was just
 // retired.
@@ -552,7 +606,7 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 		return nil
 	}
 	before := cur.clone()
-	cur.Enabled = enabled
+	cur.Enabled, cur.Frozen = enabled, !enabled
 	cur.UpdatedAt = time.Now().UTC()
 	// In place, like Rotate: the slice snapshot would not undo it.
 	if err := s.persistLocked(); err != nil {
