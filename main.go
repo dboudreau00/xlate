@@ -126,6 +126,9 @@ func main() {
 	if *statePath == "" {
 		log.Fatal("-state must not be empty")
 	}
+	if err := checkAuditPath(*auditPath); err != nil {
+		log.Fatal(err)
+	}
 
 	token := *adminToken
 	if token == "" {
@@ -247,6 +250,19 @@ func main() {
 		log.Fatalf("serve: %v", err)
 	}
 	<-done
+}
+
+// checkAuditPath refuses, at startup, a trail that is there and is not a file. A
+// trail has to be read back and synced: a pipe hung the start for ever, and
+// /dev/null logged a failed write for every refused request.
+func checkAuditPath(path string) error {
+	if path == "" {
+		return nil
+	}
+	if fi, err := os.Stat(path); err == nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("-audit %s is not a regular file; to run without a trail, give -audit \"\"", path)
+	}
+	return nil
 }
 
 // checkWebhook refuses, at startup, an alert webhook that could never deliver
