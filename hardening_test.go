@@ -503,7 +503,9 @@ func TestStalledReaderIsDropped(t *testing.T) {
 // The deadline is for a client that has stopped, not for a slow one: as long as
 // it keeps reading it gets everything, however long the whole body takes.
 func TestSlowReaderGetsTheWholeAnswer(t *testing.T) {
-	const deadline = 600 * time.Millisecond
+	// Windows looks at a closed receive window again after 300 ms and then after
+	// 600, so on loopback one piece can take that long whatever the client does.
+	const deadline = 1500 * time.Millisecond
 	shortWriteTimeout(t, deadline)
 	page := bytes.Repeat([]byte("0123456789abcdef"), 1<<20)
 	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
@@ -535,12 +537,12 @@ func TestSlowReaderGetsTheWholeAnswer(t *testing.T) {
 				if err != nil {
 					t.Fatalf("cut off after %d of %d bytes and %v: %v", int64(got.Len())+n, len(page), time.Since(start), err)
 				}
-				time.Sleep(30 * time.Millisecond)
+				time.Sleep(40 * time.Millisecond)
 			}
 			if !bytes.Equal(got.Bytes(), page) {
 				t.Errorf("got %d bytes, want %d unchanged", got.Len(), len(page))
 			}
-			if d := time.Since(start); d < 2*deadline {
+			if d := time.Since(start); d < deadline*3/2 {
 				t.Errorf("read in %v, too fast to show anything with a deadline of %v", d, deadline)
 			}
 		})

@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -318,7 +321,7 @@ func age(tw *Tripwire, account string, d time.Duration) {
 }
 
 func TestTripwireTripLockRearmReset(t *testing.T) {
-	tw := NewTripwire(5, time.Minute, 30*time.Millisecond, "lock")
+	tw := NewTripwire(5, time.Minute, time.Hour, "lock")
 
 	// Attempts 1..5 stay quiet; the 6th trips, exactly once.
 	for i := 0; i < 5; i++ {
@@ -348,7 +351,7 @@ func TestTripwireTripLockRearmReset(t *testing.T) {
 		t.Fatal("unrelated account locked")
 	}
 	// Lock expiry re-arms.
-	time.Sleep(40 * time.Millisecond)
+	age(tw, "acme", time.Hour)
 	if locked, _ := tw.Gate("acme"); locked {
 		t.Fatal("gate still locked after expiry")
 	}
@@ -364,10 +367,10 @@ func TestTripwireTripLockRearmReset(t *testing.T) {
 }
 
 func TestTripwireWindowSlides(t *testing.T) {
-	tw := NewTripwire(2, 30*time.Millisecond, time.Minute, "alert")
+	tw := NewTripwire(2, time.Minute, time.Minute, "alert")
 	tw.RecordDenied("a", "1.1.1.1")
 	tw.RecordDenied("a", "1.1.1.1")
-	time.Sleep(40 * time.Millisecond) // both age out of the window
+	age(tw, "a", time.Minute) // both leave the window
 	if info := tw.RecordDenied("a", "1.1.1.1"); info != nil {
 		t.Fatal("stale attempts counted toward threshold")
 	}
@@ -375,13 +378,29 @@ func TestTripwireWindowSlides(t *testing.T) {
 
 // --- alert signing -------------------------------------------------------
 
+// What a receiver computes from the body it got and the secret it shares has to
+// be what the header says. DEPLOYMENT.md has the same few lines in Python.
 func TestAlertSignature(t *testing.T) {
-	body := []byte(`{"event":"tripwire"}`)
-	mac := hmac.New(sha256.New, []byte("s3cret"))
-	mac.Write(body)
-	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	// The header format is a contract for receivers; pin it.
-	if !strings.HasPrefix(want, "sha256=") || len(want) != 7+64 {
-		t.Fatalf("signature format drifted: %s", want)
+	type alert struct{ sig, body string }
+	got := make(chan alert, 1)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- alert{r.Header.Get("X-Xlate-Signature"), string(b)}
+	}))
+	defer hook.Close()
+	for secret, signed := range map[string]bool{"review-shared-secret": true, "": false} {
+		if err := NewAlerter(hook.URL, secret, nil).post([]byte(`{"event":"tripwire"}`)); err != nil {
+			t.Fatal(err)
+		}
+		a := <-got
+		want := ""
+		if signed {
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write([]byte(a.body))
+			want = "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		}
+		if a.sig != want || a.body != `{"event":"tripwire"}` {
+			t.Errorf("secret %q: signature %q over %s, want %q", secret, a.sig, a.body, want)
+		}
 	}
 }

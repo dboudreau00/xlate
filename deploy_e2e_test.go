@@ -145,6 +145,24 @@ func TestNoPayloadInTheRealProcessLog(t *testing.T) {
 	}
 }
 
+func TestTrustProxyReachesTheServer(t *testing.T) {
+	for _, flag := range []bool{true, false} {
+		var extra []string
+		want := "127.0.0.1"
+		if flag {
+			extra, want = []string{"-trust-proxy"}, "198.51.100.7"
+		}
+		in := start(t, extra...)
+		mkAccount(t, in, map[string]any{"id": "x"})
+		do(t, "POST", in.base+"/t/x/a2b", "wrong", `{}`, map[string]string{"X-Forwarded-For": "198.51.100.7"})
+		b, _ := os.ReadFile(in.auditPath)
+		_, denied, _ := strings.Cut(string(b), `"event":"ingest.denied"`)
+		if !strings.Contains(denied, `"ip":"`+want+`"`) {
+			t.Errorf("-trust-proxy %v: want %s on the trail:\n%s", flag, want, denied)
+		}
+	}
+}
+
 // A stop lets requests finish, then alerts, then writes down what was held back.
 // Its own record is the last one. Each is tried with nothing else to wait for,
 // or the wait for one would hide that nobody waits for the other.

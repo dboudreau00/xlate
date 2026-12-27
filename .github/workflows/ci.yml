@@ -20,8 +20,10 @@ jobs:
           check-latest: true
 
       - name: gofmt
+        # setup-go goes by the go line in go.mod, and every go command then uses
+        # the newer one on the toolchain line. This takes the gofmt of that one.
         run: |
-          out="$(gofmt -l .)"
+          out="$("$(go env GOROOT)/bin/gofmt" -l .)"
           if [ -n "$out" ]; then echo "gofmt required:"; echo "$out"; exit 1; fi
 
       - name: go vet
@@ -29,6 +31,9 @@ jobs:
           go vet ./...
           go vet -tags e2e ./...
           go vet -tags tutorial ./...
+          # Modules of their own, which ./... does not reach.
+          (cd livetest && go vet .)
+          (cd demo/upstream && go vet .)
 
       - name: build
         run: go build ./...
@@ -41,6 +46,11 @@ jobs:
 
       - name: tutorial replay
         run: go test -tags tutorial -run TestTutorialTranscript -count=1 ./...
+
+      - name: live test, the binary between two partners
+        run: |
+          go build -o xlate .
+          cd livetest && XLATE_BIN=../xlate go run .
 
       - name: coverage
         run: |
