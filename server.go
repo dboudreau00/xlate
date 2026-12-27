@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,7 @@ type Server struct {
 	client     *http.Client
 	startedAt  time.Time
 	adminHTML  []byte
+	adminCSP   string
 	work       workSlots
 
 	// Admin-plane denials are audited coalesced, per source address: one
@@ -95,6 +97,7 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		maxBody:     maxBody,
 		startedAt:   time.Now(),
 		adminHTML:   adminHTML,
+		adminCSP:    consoleCSP(adminHTML),
 		work:        newWorkSlots(),
 		client: &http.Client{
 			Transport: transport,
@@ -1210,7 +1213,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	s.forgetExpiredShapes()
 	entries := s.logs.List(r.URL.Query().Get("account"), limit)
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "size": len(s.logs.buf)})
 }
 
 // handleStats powers the dashboard: lifetime counters for this node
@@ -1240,9 +1243,21 @@ func (s *Server) handleAdminUI(w http.ResponseWriter, _ *http.Request) {
 	// frame-ancestors does not fall back to default-src; without it any
 	// origin could frame the console around the admin-token prompt.
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", s.adminCSP)
 	_, _ = pacedWriter{w}.Write(s.adminHTML)
+}
+
+// consoleCSP lets the console run its own script and no other: none that came in
+// with an account's name or a partner's field, and no inline handler. The hash is
+// taken from the page that is served, so it cannot fall behind it.
+func consoleCSP(page []byte) string {
+	_, script, _ := bytes.Cut(page, []byte("<script>"))
+	script, _, _ = bytes.Cut(script, []byte("</script>"))
+	// A browser hashes the script as it parsed it, and it reads \r\n as \n. A
+	// checkout on Windows may have put those there.
+	sum := sha256.Sum256(bytes.ReplaceAll(script, []byte("\r\n"), []byte("\n")))
+	return "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) +
+		"'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
 // ---------------------------------------------------------------------------
