@@ -531,6 +531,54 @@ func TestARedirectDoesNotHandOverTheTargetsQuery(t *testing.T) {
 // ---------------------------------------------------------------------------
 // How much is worked on at once
 
+func TestWorkSlots(t *testing.T) {
+	ws := newWorkSlots()
+	take := func(ctx context.Context, size int) (func(), bool) {
+		t.Helper()
+		var free func()
+		ok, done := false, make(chan struct{})
+		go func() {
+			free, ok = ws.take(ctx, size)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("still waiting for a place after 10s")
+		}
+		return free, ok
+	}
+	ctx := context.Background()
+	var frees []func()
+	for range largeSlots {
+		free, ok := take(ctx, largeBody)
+		if !ok {
+			t.Fatal("no place for a large message although there are some")
+		}
+		frees = append(frees, free)
+	}
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, ok := take(gone, largeBody); ok {
+		t.Fatalf("more than %d large messages at once", largeSlots)
+	}
+	if free, ok := take(ctx, largeBody-1); !ok {
+		t.Error("a small message found no place because of large ones")
+	} else {
+		free()
+	}
+	time.AfterFunc(50*time.Millisecond, func() {
+		frees[0]()
+		frees[0]() // a second call must not give back a place that is not its own
+	})
+	if _, ok := take(ctx, largeBody); !ok {
+		t.Error("the one that waited did not get the place")
+	}
+	if _, ok := take(gone, largeBody); ok {
+		t.Error("giving one place back twice made two")
+	}
+}
+
 // post sends a message that is given up with ctx, so that a test about waiting
 // fails instead of waiting itself.
 func post(ctx context.Context, url, token, body string) (status, size int, err error) {
@@ -547,6 +595,123 @@ func post(ctx context.Context, url, token, body string) (status, size int, err e
 	b, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, len(b), err
 }
+
+// bulk is a message of the given size that the test map leaves alone.
+func bulk(size int) string { return `{"pad":"` + strings.Repeat("x", size) + `"}` }
+
+// A place is for work, not for waiting: far more messages than places can be on
+// their way to a slow destination.
+func TestAWaitingForwardHoldsNoPlace(t *testing.T) {
+	const n = 3 * largeSlots
+	arrived, release := make(chan struct{}, n), make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		arrived <- struct{}{}
+		<-release
+		answerJSON(w, bulk(largeBody))
+	}))
+	defer up.Close()
+	ts := newAPI(t)
+	mustCreate(t, ts, mtDoc("many", newMtPartner(t), &mtPartner{Server: up}, nil, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			if st, size, err := post(ctx, ts.URL+"/t/many/a2b", mtAIn, bulk(2*largeBody)); st != 200 || size < largeBody {
+				t.Errorf("got %d with %d bytes: %v", st, size, err)
+			}
+		})
+	}
+	defer wg.Wait()
+	defer close(release)
+	for i := range n {
+		select {
+		case <-arrived:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%d of %d messages reached the destination; the others wait for a place that a waiting one holds", i, n)
+		}
+	}
+}
+
+func TestOnlySoManyLargeMessagesAreInWork(t *testing.T) {
+	up := newMtPartner(t)
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	mustCreate(t, ts, mtDoc("busy", newMtPartner(t), up, nil, nil))
+	var frees []func()
+	for range largeSlots {
+		free, _ := srv.work.take(context.Background(), largeBody)
+		frees = append(frees, free)
+	}
+	limit, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	send := func(ctx context.Context, body string) (int, error) {
+		st, _, err := post(ctx, ts.URL+"/t/busy/a2b", mtAIn, body)
+		return st, err
+	}
+
+	// Small ones pass.
+	if st, err := send(limit, `{"payment_id":"p"}`); st != 200 {
+		t.Fatalf("a small message while the large places are taken: %d %v", st, err)
+	}
+	up.take(t)
+
+	// A large one waits, and stops waiting when its caller goes away.
+	ctx, hangUp := context.WithCancel(limit)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if st, err := send(ctx, bulk(largeBody)); err == nil {
+			t.Errorf("answered %d although nothing could be worked on", st)
+		}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	hangUp()
+	<-done
+	waitFor(t, "the row of the caller that hung up", func() bool { return srv.logs.List("busy", 1)[0].Status == statusHungUp })
+	if up.hits() != 0 {
+		t.Error("a message was forwarded without a place to work on it")
+	}
+
+	// The answer needs a place as well.
+	up.answer(200, "application/json", bulk(largeBody))
+	got := make(chan int, 1)
+	go func() {
+		defer close(got)
+		st, _ := send(limit, `{"payment_id":"p"}`)
+		got <- st
+	}()
+	waitFor(t, "the forward", func() bool { return up.hits() == 1 })
+	select {
+	case st := <-got:
+		t.Errorf("a large answer was worked on without a place: %d", st)
+	case <-time.After(200 * time.Millisecond):
+	}
+	frees[0]()
+	if st := <-got; st != 200 {
+		t.Errorf("after a place was free: %d", st)
+	}
+}
+
+// Whoever is told no must be able to read it slowly without holding the others
+// up: the place is given back when the answer begins.
+func TestAnAnswerHoldsNoPlace(t *testing.T) {
+	ws := newWorkSlots()
+	free, _ := ws.take(context.Background(), largeBody)
+	rec := httptest.NewRecorder()
+	w := freeing{rec, free}
+	writeJSON(w, 400, "no")
+	if rec.Code != 400 || len(ws.large) != 0 {
+		t.Errorf("status %d, %d places still taken", rec.Code, len(ws.large))
+	}
+	if w.Unwrap() != http.ResponseWriter(rec) {
+		t.Error("the write deadline can no longer be set through it")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Answers that cannot be read, and answers that say no
 
 func TestAnswersThatCannotBeRead(t *testing.T) {
 	var srv *Server

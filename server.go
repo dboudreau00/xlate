@@ -36,6 +36,7 @@ type Server struct {
 	client     *http.Client
 	startedAt  time.Time
 	adminHTML  []byte
+	work       workSlots
 
 	// Admin-plane denials are audited coalesced: one record opens a
 	// window, repeats inside it are counted and reported when the next
@@ -92,6 +93,7 @@ func NewServer(store *Store, logs *Ring, adminToken string, maxBody int64, admin
 		maxBody:    maxBody,
 		startedAt:  time.Now(),
 		adminHTML:  adminHTML,
+		work:       newWorkSlots(),
 		client: &http.Client{
 			Transport: transport,
 			// Never follow redirects on forwarded requests; hand the 3xx
@@ -416,6 +418,18 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// From here to the answer nothing is written for a while: a place to work in
+	// and the destination may each take longer than writeTimeout.
+	disarmWrite(w)
+	free, ok := s.work.take(r.Context(), len(body))
+	if !ok {
+		entry.Status, entry.Err = statusHungUp, "the caller hung up"
+		jsonErrorCode(w, http.StatusBadRequest, "bad_body", "could not read body")
+		return
+	}
+	defer free()
+	w = freeing{w, free}
+
 	// POST, PUT and PATCH carry a JSON object, or an array where a row of the
 	// map addresses one ("[].sku"). GET and DELETE carry no body, so their input
 	// is the query string, translated as the same kind of object.
@@ -577,7 +591,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		req.Header[h] = []string{v}
 	}
 
-	disarmWrite(w) // the destination may take longer than writeTimeout
+	free()
 	resp, err := s.client.Do(req)
 	if err != nil && r.Context().Err() != nil {
 		s.hungUp(w, &entry, id, dirStr, method)
@@ -688,6 +702,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Encoding", encoding)
 	}
 	if first := leadingByte(doc); !unread && (first == '{' || (rooted && first == '[')) {
+		free, ok := s.work.take(r.Context(), len(doc))
+		if !ok {
+			s.hungUp(w, &entry, id, dirStr, method)
+			return
+		}
+		defer free()
+		w = freeing{w, free}
 		rm, err := decodeBody(doc, rooted)
 		if unread = err != nil; !unread {
 			rr := Translate(rm, acct.Map, dir.Reverse(), TranslateOptions{Strict: acct.StrictTransforms})
@@ -708,6 +729,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 				entry.Applied += rr.Applied
 			}
 		}
+		free()
 	}
 	if unread && len(acct.Map) > 0 {
 		// It may well be a document in the destination's field names, with its
@@ -1254,6 +1276,57 @@ func tokenEqual(candidate, want string) bool {
 	hw := sha256.Sum256([]byte(want))
 	return subtle.ConstantTimeCompare(hc[:], hw[:]) == 1
 }
+
+const (
+	// A body under largeBody is cheap to work on and has places of its own, so
+	// that it never waits behind large ones.
+	largeBody  = 64 << 10
+	largeSlots = 4
+	smallSlots = 32
+)
+
+// workSlots limits how many messages are decoded, translated and encoded at one
+// time. In that state a message takes up to 75 times its size in memory, and one
+// partner sending a hundred large ones at once took 7 GB. The limits are fixed
+// numbers because the work does not get faster beyond a few at a time, and the
+// number of CPUs Go reports says nothing about how much memory there is.
+type workSlots struct{ small, large chan struct{} }
+
+func newWorkSlots() workSlots {
+	return workSlots{small: make(chan struct{}, smallSlots), large: make(chan struct{}, largeSlots)}
+}
+
+// take waits for a place for a body of size bytes and returns what gives it
+// back, which may be called more than once. It reports false if the caller goes
+// away first. A place is for work alone: held during a forward or a write it
+// would let one slow party stop all the others.
+func (ws workSlots) take(ctx context.Context, size int) (free func(), ok bool) {
+	slots := ws.small
+	if size >= largeBody {
+		slots = ws.large
+	}
+	select {
+	case slots <- struct{}{}:
+		return sync.OnceFunc(func() { <-slots }), true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+// freeing gives a place in workSlots back when an answer begins, whichever
+// branch writes it, so that a client slow to read holds none.
+type freeing struct {
+	http.ResponseWriter
+	free func()
+}
+
+func (f freeing) WriteHeader(code int) {
+	f.free()
+	f.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the write deadline.
+func (f freeing) Unwrap() http.ResponseWriter { return f.ResponseWriter }
 
 func readLimited(w http.ResponseWriter, r *http.Request, max int64) ([]byte, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, max)
