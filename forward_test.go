@@ -454,6 +454,83 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("full") }
 // ---------------------------------------------------------------------------
 // Redirects
 
+// A server that redirects for a trailing slash or to https repeats the query it
+// was called with. The target's own query is where an operator may have put a
+// credential, and the redirect went to the other party with it.
+func TestARedirectDoesNotHandOverTheTargetsQuery(t *testing.T) {
+	const secret = "review-operator-secret"
+	ts := newAPI(t)
+	var style, code atomic.Value
+	code.Store(http.StatusTemporaryRedirect)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.RawQuery
+		loc := map[string]string{
+			"slash":      r.URL.Path + "/?" + q,
+			"https":      "https://" + r.Host + r.URL.Path + "?" + q,
+			"sign-in":    "https://sso.example/login?next=" + strings.NewReplacer("?", "%3F", "=", "%3D", "&", "%26").Replace(r.URL.Path+"?"+q),
+			"lower":      "/login?next=%2fapi%3fkey%3d" + secret,
+			"lower path": "/login/%2fapi%3fkey%3d" + secret,
+			"in a path":  "/login/then/" + strings.NewReplacer("/", "%2F", "?", "%3F", "=", "%3D").Replace(r.URL.Path+"?"+q) + "/",
+			"only":       "?page=2&" + q,
+			"fragment":   "/app#/start?" + q,
+			"json":       "/elsewhere/?" + q,
+		}[style.Load().(string)]
+		w.Header().Set("Location", loc)
+		if style.Load() == "json" {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.WriteHeader(code.Load().(int))
+		fmt.Fprintf(w, `{"moved":%q}`, loc)
+	}))
+	defer up.Close()
+	doc := mtDoc("fixed", newMtPartner(t), &mtPartner{Server: up}, mtAllMethods, nil)
+	doc["b"].(map[string]any)["target_url"] = up.URL + "/api?key=" + secret
+	mustCreate(t, ts, doc)
+	plain := mtDoc("plain", newMtPartner(t), &mtPartner{Server: up}, mtAllMethods, nil)
+	plain["b"].(map[string]any)["target_url"] = up.URL + "/api"
+	mustCreate(t, ts, plain)
+
+	for name, want := range map[string]string{
+		"slash": "/api/", "https": "https://" + up.Listener.Addr().String() + "/api", "sign-in": "https://sso.example/login",
+		"in a path": "/login/then/%2Fapi", "only": "", "fragment": "/app#/start", "json": "/elsewhere/",
+		"lower": "/login", "lower path": "/login/%2fapi",
+	} {
+		style.Store(name)
+		for _, method := range []string{"POST", "GET"} {
+			path, body := "/t/fixed/a2b", any(`{"payment_id":"p"}`)
+			if method == "GET" {
+				path, body = path+"?payment_id=p", nil
+			}
+			r := call(t, ts, method, path, mtAIn, body)
+			if r.status != http.StatusTemporaryRedirect || r.hdr.Get("Location") != want {
+				t.Errorf("%s, %s: got %d to %q, want 307 to %q", name, method, r.status, r.hdr.Get("Location"), want)
+			}
+			if all := fmt.Sprint(r.hdr, string(r.body)); strings.Contains(all, secret) || strings.Contains(all, "payment_proof") {
+				t.Errorf("%s, %s: the caller got %s", name, method, all)
+			}
+		}
+	}
+
+	style.Store("slash")
+	for _, c := range []int{300, 301, 302, 303, 308} {
+		code.Store(c)
+		r := call(t, ts, "POST", "/t/fixed/a2b", mtAIn, `{"payment_id":"p"}`)
+		if all := fmt.Sprint(r.hdr, string(r.body)); r.status != c || strings.Contains(all, secret) {
+			t.Errorf("a %d reached the caller as %d %s", c, r.status, all)
+		}
+	}
+
+	// Without a query of the operator's there is nothing to protect, and the
+	// redirect crosses as it always has.
+	style.Store("slash")
+	if r := call(t, ts, "POST", "/t/plain/a2b", mtAIn, `{}`); r.hdr.Get("Location") != "/api/?" || !strings.Contains(string(r.body), "moved") {
+		t.Errorf("a redirect from a target without a query changed: %v %s", r.hdr, r.body)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// How much is worked on at once
+
 // post sends a message that is given up with ctx, so that a test about waiting
 // fails instead of waiting itself.
 func post(ctx context.Context, url, token, body string) (status, size int, err error) {
@@ -470,6 +547,208 @@ func post(ctx context.Context, url, token, body string) (status, size int, err e
 	b, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, len(b), err
 }
+
+func TestAnswersThatCannotBeRead(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	a, b := newMtPartner(t), newMtPartner(t)
+	mustCreate(t, ts, mtDoc("lax", a, b, nil, nil))
+	strict := mtDoc("strict", a, b, nil, nil)
+	strict["strict_transforms"] = true
+	mustCreate(t, ts, strict)
+	nomap := mtDoc("nomap", a, b, nil, nil)
+	nomap["map"], nomap["strict_transforms"] = []map[string]any{}, true
+	mustCreate(t, ts, nomap)
+
+	for name, tc := range map[string]struct {
+		body   string
+		unread bool
+	}{
+		"a byte of Latin-1": {"{\"payment_proof\":\"P\",\"created_epoch\":\"never\",\"name\":\"Jos\xe9\"}", true},
+		"two documents":     {`{"payment_proof":"P"}{"payment_proof":"Q"}`, true},
+		"cut short":         {`{"payment_proof":"P"`, true},
+		"a page":            {"<html>Jos\xe9 payment_proof</html>", false},
+		"text":              {"payment_proof", false},
+		"a bare list":       {`[{"payment_proof":"P"}]`, false},
+		"nothing":           {"", false},
+	} {
+		b.answer(200, "application/json", tc.body)
+		warned := ""
+		if tc.unread {
+			warned = "1"
+		}
+		if r := call(t, ts, "POST", "/t/lax/a2b", mtAIn, `{}`); r.status != 200 || string(r.body) != tc.body || r.hdr.Get("X-Xlate-Warnings") != warned {
+			t.Errorf("%s: got %d, warnings %q, %q", name, r.status, r.hdr.Get("X-Xlate-Warnings"), r.body)
+		}
+		r := call(t, ts, "POST", "/t/strict/a2b", mtAIn, `{}`)
+		if tc.unread {
+			if r.status != 502 || r.json(t)["code"] != "upstream_invalid" || strings.Contains(string(r.body), "payment_proof") {
+				t.Errorf("%s, strict: got %d %q", name, r.status, r.body)
+			}
+		} else if r.status != 200 || string(r.body) != tc.body {
+			t.Errorf("%s, strict: got %d %q", name, r.status, r.body)
+		}
+		// With no map there are no names to keep apart.
+		if r := call(t, ts, "POST", "/t/nomap/a2b", mtAIn, `{}`); r.status != 200 || r.hdr.Get("X-Xlate-Warnings") != "" {
+			t.Errorf("%s, no map: got %d, warnings %q", name, r.status, r.hdr.Get("X-Xlate-Warnings"))
+		}
+	}
+	// An error page is no different: under strict it is not shown, and the status
+	// says what the destination thought.
+	b.answer(400, "application/json", `{"payment_proof":"P"`)
+	if r := call(t, ts, "POST", "/t/lax/a2b", mtAIn, `{}`); r.status != 400 || r.hdr.Get("X-Xlate-Warnings") != "1" {
+		t.Errorf("a 400 cut short: got %d, warnings %q", r.status, r.hdr.Get("X-Xlate-Warnings"))
+	}
+	if r := call(t, ts, "POST", "/t/strict/a2b", mtAIn, `{}`); r.status != 400 || r.json(t)["code"] != "upstream_invalid" {
+		t.Errorf("a 400 cut short, strict: got %d %s", r.status, r.body)
+	}
+	found := false
+	for _, rec := range mtTrail(t, srv, "ingest.rejected") {
+		found = found || rec["reason"] == "response_unreadable"
+	}
+	if !found || strings.Contains(strictTrail(t, srv), "Jos") {
+		t.Errorf("the refusal is not on the trail as it should be:\n%s", strictTrail(t, srv))
+	}
+}
+
+// net/http undoes gzip, which it asks for. Anything else a destination sends on
+// its own account is passed on with its label, or nobody could undo it.
+func TestAnAnswerInAnotherEncodingKeepsItsLabel(t *testing.T) {
+	ts := newAPI(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "br")
+		_, _ = w.Write([]byte("\x0b\x02\x80{}\x03"))
+	}))
+	defer up.Close()
+	a := newMtPartner(t)
+	mustCreate(t, ts, mtDoc("lax", a, &mtPartner{Server: up}, nil, nil))
+	strict := mtDoc("strict", a, &mtPartner{Server: up}, nil, nil)
+	strict["strict_transforms"] = true
+	mustCreate(t, ts, strict)
+	r := call(t, ts, "POST", "/t/lax/a2b", mtAIn, `{}`)
+	if r.status != 200 || r.hdr.Get("Content-Encoding") != "br" || r.hdr.Get("X-Xlate-Warnings") != "1" || string(r.body) != "\x0b\x02\x80{}\x03" {
+		t.Errorf("got %d %v %q", r.status, r.hdr, r.body)
+	}
+	r = call(t, ts, "POST", "/t/strict/a2b", mtAIn, `{}`)
+	if r.status != 502 || r.json(t)["code"] != "upstream_invalid" || r.hdr.Get("Content-Encoding") != "" {
+		t.Errorf("strict: got %d %v %q", r.status, r.hdr, r.body)
+	}
+}
+
+// What is not UTF-8 is not JSON. The decoder puts U+FFFD in its place without a
+// word, so a name in Latin-1 arrived altered.
+// Some servers write the character set into Content-Encoding, or "none". The
+// document is plain all the same, and is translated. A text is relayed.
+func TestAWrongEncodingLabelDoesNotStopTheTranslation(t *testing.T) {
+	ts := newAPI(t)
+	label, sent := "", ""
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", label)
+		answerJSON(w, sent)
+	}))
+	defer up.Close()
+	doc := mtDoc("strict", newMtPartner(t), &mtPartner{Server: up}, nil, nil)
+	doc["strict_transforms"] = true
+	mustCreate(t, ts, doc)
+	for _, label = range []string{"utf-8", "none", "binary", "identity, identity", "Identity", "gzip, identity"} {
+		for body, want := range map[string]string{
+			`{"payment_proof":"P"}`:           `{"payment_id":"P"}`,
+			"\ufeff{\"payment_proof\":\"P\"}": `{"payment_id":"P"}`,
+			"OK":                              "OK",
+			"":                                "",
+		} {
+			sent = body
+			r := call(t, ts, "POST", "/t/strict/a2b", mtAIn, `{}`)
+			if r.status != 200 || string(r.body) != want || r.hdr.Get("X-Xlate-Warnings") != "" || r.hdr.Get("Content-Encoding") != "" {
+				t.Errorf("%q, %q: got %d %v %s", label, body, r.status, r.hdr, r.body)
+			}
+		}
+	}
+}
+
+func TestARequestThatIsNotUTF8IsRefused(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	mustCreate(t, ts, mtDoc("latin", a, b, nil, nil))
+	for _, body := range []string{"{\"payment_id\":\"Jos\xe9\"}", "{\"Jos\xe9\":1}", "\xff\xfe{\x00}\x00"} {
+		r := call(t, ts, "POST", "/t/latin/a2b", mtAIn, body)
+		if r.status != 400 || r.json(t)["code"] != "bad_json" || !strings.Contains(string(r.body), "UTF-8") {
+			t.Errorf("%q: got %d %s", body, r.status, r.body)
+		}
+	}
+	if b.hits() != 0 {
+		t.Error("an altered message was forwarded")
+	}
+	// The dry run says the same.
+	r := admin(t, ts, "POST", "/api/admin/accounts/latin/test", "{\"direction\":\"a2b\",\"payload\":{\"payment_id\":\"Jos\xe9\"}}")
+	if r.status != 400 || !strings.Contains(string(r.body), "UTF-8") {
+		t.Errorf("dry run: got %d %s", r.status, r.body)
+	}
+}
+
+// A destination that refuses a request in a shape the map cannot take used to
+// be reported as a failed gateway: a mistake that needs correcting looked like
+// one that needs repeating.
+func TestADestinationsRefusalKeepsItsStatus(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	status, retry, body := http.StatusOK, "", ""
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if retry != "" {
+			w.Header().Set("Retry-After", retry)
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer up.Close()
+	a, b := newMtPartner(t), &mtPartner{Server: up}
+	rows := []map[string]any{
+		{"a": "lines[].sku", "b": "items[].product_code"},
+		{"a": "created_at", "b": "created_epoch", "transform": rootDate},
+	}
+	mustCreate(t, ts, rootDoc("lax", a, b, rows, nil))
+	mustCreate(t, ts, rootDoc("strict", a, b, rows, map[string]any{"strict_transforms": true}))
+	mustCreate(t, ts, rootDoc("wrap", a, b, rootWrapRows, nil))
+
+	failures := func() uint64 { return srv.stats.Snapshot().ServerErr }
+	for name, tc := range map[string]struct {
+		id, body, retry string
+		sent, want      int
+	}{
+		"a list field that is missing": {"lax", `{"items":["This field is required."]}`, "", 400, 400},
+		"a date that is refused":       {"strict", `{"created_epoch":["must be later"]}`, "", 422, 422},
+		"an envelope without data":     {"wrap", `{"success":false,"message":"slow down","data":null}`, "30", 429, 429},
+		"an answer that is no refusal": {"lax", `{"items":["x"]}`, "", 200, 502},
+		"a destination that is down":   {"lax", `{"items":["x"]}`, "60", 503, 503},
+	} {
+		status, retry, body = tc.sent, tc.retry, tc.body
+		before := failures()
+		msg := `{"created_at":"2024-03-01T09:00:00Z"}`
+		if tc.id == "wrap" {
+			msg = `[{"sku":"s"}]`
+		}
+		r := call(t, ts, "POST", "/t/"+tc.id+"/a2b", mtAIn, msg)
+		if r.status != tc.want || r.json(t)["code"] != "upstream_invalid" || r.hdr.Get("Retry-After") != tc.retry {
+			t.Errorf("%s: want %d upstream_invalid, Retry-After %q; got %d %q %s", name, tc.want, tc.retry, r.status, r.hdr.Get("Retry-After"), r.body)
+		}
+		for _, leak := range []string{"items", "created_epoch", "required", "later", "success", "slow down"} {
+			if strings.Contains(string(r.body), leak) {
+				t.Errorf("%s: %q reached the caller: %s", name, leak, r.body)
+			}
+		}
+		if failed := failures() - before; failed != 0 && tc.want < 500 {
+			t.Errorf("%s: counted as a failure of the destination", name)
+		}
+	}
+	if n := len(mtTrail(t, srv, "ingest.rejected")); n != 5 {
+		t.Errorf("%d records of a withheld answer, want 5", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Giving up
 
 func TestAccountTimeoutIsHonoured(t *testing.T) {
 	stop := make(chan struct{})

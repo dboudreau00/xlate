@@ -195,6 +195,23 @@ func queryValues(m map[string]any) (url.Values, error) {
 	return out, nil
 }
 
+// hasQuery reports whether a target URL has a query of its own. A target has no
+// fragment, so everything after the question mark is one.
+func hasQuery(target string) bool {
+	_, query, _ := strings.Cut(target, "?")
+	return query != ""
+}
+
+// withoutQuery cuts a Location where its query begins. A sign-in page is often
+// told where to return to in its own path, percent-encoded, so that form of the
+// question mark ends it as well.
+func withoutQuery(location string) string {
+	for _, mark := range []string{"?", "%3F", "%3f"} {
+		location, _, _ = strings.Cut(location, mark)
+	}
+	return location
+}
+
 // withQuery appends the translated parameters to the target URL's own query.
 // What the target fixes is kept byte for byte and always wins: a parameter of
 // the same name, in any letter case since some servers fold it, is refused.

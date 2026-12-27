@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"unicode/utf8"
 )
 
 // A body can be an object or, where the map says so, an array: rows whose
@@ -25,11 +27,20 @@ func leadingByte(b []byte) byte {
 	return 0
 }
 
+var errNotUTF8 = errors.New("not UTF-8")
+
 // decodeBody decodes a data-plane body that may be a top-level array. rooted
 // says that some row addresses one on this side of the message; only then is a
 // bare array decoded, and it comes back wrapped under rootKey. Anything else
 // is decoded as an object, errors included, exactly as it always was.
+//
+// Bytes that are not UTF-8 are an error, as they are in JSON. The decoder would
+// replace them with U+FFFD and say nothing, so a name with an accent in Latin-1
+// would arrive altered.
 func decodeBody(b []byte, rooted bool) (map[string]any, error) {
+	if !utf8.Valid(b) {
+		return nil, errNotUTF8
+	}
 	if rooted && leadingByte(b) == '[' {
 		dec := json.NewDecoder(bytes.NewReader(b))
 		dec.UseNumber()

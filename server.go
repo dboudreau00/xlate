@@ -443,6 +443,9 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			if rooted {
 				msg = "body must be a single JSON object or array"
 			}
+			if errors.Is(err, errNotUTF8) {
+				msg = "body must be encoded in UTF-8"
+			}
 			fail(http.StatusBadRequest, "bad_json", msg)
 			return
 		}
@@ -626,6 +629,44 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	entry.RespBytes = len(respBody)
 
+	// refuse withholds an answer the caller could not read in its own words. The
+	// destination has already acted on the request, so this cannot undo it. It
+	// keeps a value in the wrong representation, or the destination's own field
+	// names, from reaching the caller, who is told that the answer was unusable
+	// and nothing about it. An answer that itself refuses the request keeps its
+	// status: as a 502 it would look like a failure worth trying again.
+	refuse := func(reason string, fields []string, why string) {
+		status := http.StatusBadGateway
+		if resp.StatusCode >= 400 {
+			status = resp.StatusCode
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				w.Header().Set("Retry-After", ra)
+			}
+		}
+		entry.Status, entry.Err = status, why
+		detail := map[string]any{
+			"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": reason, "upstream": resp.StatusCode,
+		}
+		if len(fields) > 0 {
+			detail["fields"] = fields
+		}
+		s.auditEmit("account:"+id, "ingest.rejected", detail)
+		jsonErrorCode(w, status, "upstream_invalid", "upstream response could not be converted")
+	}
+
+	// A relayed redirect keeps its Location, or the caller gets a bare 3xx it
+	// cannot act on. But a server that redirects repeats the query it was called
+	// with, in the Location and often in the body, and the target's own query is
+	// where an operator may have put a credential. So with one there, the
+	// Location goes without a query and the body does not go at all.
+	location := ""
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		location = resp.Header.Get("Location")
+		if hasQuery(to.TargetURL) {
+			location, respBody = withoutQuery(location), nil
+		}
+	}
+
 	// Reverse-map JSON object responses so the caller reads its own
 	// vocabulary on the return leg. Anything else passes through raw. The body
 	// decides, not its label: frameworks send JSON as text/plain, as text/html
@@ -635,42 +676,49 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	ct := resp.Header.Get("Content-Type")
 	outResp := respBody
 	rooted := addressesRoot(acct.Map, dir.Reverse())
-	// A byte order mark is not part of the document, and the decoder refuses
-	// it. Bytes that are not UTF-8 it would turn into U+FFFD, so a body with
-	// any is relayed as it came.
+	// A byte order mark is not part of the document, and the decoder refuses it.
 	doc := bytes.TrimPrefix(respBody, utf8BOM)
-	if first := leadingByte(doc); (first == '{' || (rooted && first == '[')) && utf8.Valid(doc) {
-		if rm, err := decodeBody(doc, rooted); err == nil {
+	// Compressed in a way net/http did not ask for and does not undo, a body
+	// cannot be told apart from a document, let alone read. The label alone does
+	// not say so: some servers put the character set there, or "none". Text is
+	// not compressed, and what is compressed is not text.
+	encoding := resp.Header.Get("Content-Encoding")
+	unread := encoding != "" && !strings.EqualFold(encoding, "identity") && !utf8.Valid(respBody)
+	if unread {
+		w.Header().Set("Content-Encoding", encoding)
+	}
+	if first := leadingByte(doc); !unread && (first == '{' || (rooted && first == '[')) {
+		rm, err := decodeBody(doc, rooted)
+		if unread = err != nil; !unread {
 			rr := Translate(rm, acct.Map, dir.Reverse(), TranslateOptions{Strict: acct.StrictTransforms})
-			if len(rr.Failed) > 0 || len(rr.Refused) > 0 {
-				// The destination has already acted on the request, so this
-				// cannot undo it. It keeps a value in the wrong
-				// representation, or an array in the destination's own field
-				// names, from reaching the caller, who is told the response
-				// was unusable, in no vocabulary but its own.
-				reason, fields, why := "response_transform", boundedPaths(rr.Failed), "strict: response transform refused"
-				if len(rr.Refused) > 0 {
-					reason, fields, why = "response_array", refusalPaths(boundedRefusals(rr.Refused)), "array: response refused"
-				}
-				entry.Status = http.StatusBadGateway
-				entry.Err = why
-				entry.Warnings += rr.Warned
-				s.auditEmit("account:"+id, "ingest.rejected", map[string]any{
-					"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": reason,
-					"upstream": resp.StatusCode, "fields": fields,
-				})
-				jsonErrorCode(w, http.StatusBadGateway, "upstream_invalid", "upstream response could not be converted")
+			// Return-leg warnings count too. Dropping them made a permanently
+			// broken response format invisible: the value failed open on every
+			// request and nothing said so.
+			entry.Warnings += rr.Warned
+			if len(rr.Refused) > 0 {
+				refuse("response_array", refusalPaths(boundedRefusals(rr.Refused)), "array: response refused")
+				return
+			}
+			if len(rr.Failed) > 0 {
+				refuse("response_transform", boundedPaths(rr.Failed), "strict: response transform refused")
 				return
 			}
 			if b, err := json.Marshal(bodyOf(rr.Out)); err == nil {
 				outResp = b
 				entry.Applied += rr.Applied
-				// Return-leg warnings count too. Dropping them made a
-				// permanently broken response format invisible: the value
-				// failed open on every request and nothing said so.
-				entry.Warnings += rr.Warned
 			}
 		}
+	}
+	if unread && len(acct.Map) > 0 {
+		// It may well be a document in the destination's field names, with its
+		// values unconverted. That is what strict is there to stop; without it
+		// the answer crosses as it came, and the warning says so.
+		if acct.StrictTransforms {
+			w.Header().Del("Content-Encoding")
+			refuse("response_unreadable", nil, "strict: response could not be read")
+			return
+		}
+		entry.Warnings++
 	}
 
 	if ct != "" {
@@ -678,15 +726,10 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Content-Type", "application/json")
 	}
-	// A relayed redirect must keep its Location or the caller gets a bare
-	// 3xx it cannot act on (the redirect body names the target anyway, so
-	// stripping the header hid nothing). Retry-After likewise carries the
-	// actionable half of a relayed 429/503.
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		if loc := resp.Header.Get("Location"); loc != "" {
-			w.Header().Set("Location", loc)
-		}
+	if location != "" {
+		w.Header().Set("Location", location)
 	}
+	// The actionable half of a relayed 429 or 503.
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		w.Header().Set("Retry-After", ra)
 	}
@@ -1028,12 +1071,14 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	} else if dirOK {
 		rooted := addressesRoot(acct.Map, dir)
 		var err error
-		if payload, err = decodeBody(in.Payload, rooted); err != nil {
-			if rooted {
-				ve.add("payload", "must be a JSON object or array")
-			} else {
-				ve.add("payload", "must be a JSON object")
-			}
+		payload, err = decodeBody(in.Payload, rooted)
+		switch {
+		case errors.Is(err, errNotUTF8):
+			ve.add("payload", "must be encoded in UTF-8")
+		case err != nil && rooted:
+			ve.add("payload", "must be a JSON object or array")
+		case err != nil:
+			ve.add("payload", "must be a JSON object")
 		}
 	}
 	if len(ve) > 0 {
