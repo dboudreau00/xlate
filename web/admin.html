@@ -1490,8 +1490,10 @@ $("btn-test").addEventListener("click", async () => {
 /* integration snippets */
 // One curl per method the side may send. A body method sends JSON; GET and
 // DELETE send the same fields in the query string, which curl -G builds.
+// A token set over the API may have an apostrophe, which would end the quotes.
+const quoted = (tok) => tok.replaceAll("'", "'\\''");
 function curlFor(method, url, tok) {
-  const auth = `-H 'Authorization: Bearer ${tok || "<inbound token>"}'`;
+  const auth = `-H 'Authorization: Bearer ${quoted(tok || "<inbound token>")}'`;
   if (bodyless(method))
     return `curl -G -X ${method} ${url} \\\n  ${auth} \\\n  --data-urlencode 'field=value'`;
   return `curl -X ${method} ${url} \\\n  ${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"field":"value"}'`;
@@ -1508,7 +1510,7 @@ function renderIntegration() {
     const tok = ep.inbound_token;
     const { methods, text } = curlsFor(ep, url);
     // Every occurrence: with several methods the token appears in each curl.
-    const curlMasked = tok ? text.split(tok).join(mask(tok)) : text;
+    const curlMasked = tok ? text.split(quoted(tok)).join(mask(tok)) : text;
     const how = methods.length === 1 && methods[0] === "POST"
       ? `${esc(from)} POSTs here with its inbound token; xlate translates and delivers to ${esc(to)}.`
       : `${esc(from)} may send ${methods.join(", ")} here with its inbound token; xlate translates and delivers the same method to ${esc(to)}.` +
@@ -1775,6 +1777,7 @@ function renderTopo() {
   const key = width + "|" + lanes.map(l => [l.acct.id, l.status, l.acct.a.label, l.acct.b.label,
     l.acct.a.target_url, l.acct.b.target_url, laneFlow(l).join()].join("\u0001")).join("\u0002");
   if (key !== D.topoKey) {
+    const at = document.activeElement.closest(".lane-node");
     $("topo-a").innerHTML = lanes.map(l => laneNode(l, "a")).join("") ||
       `<p class="topo-none">No integrations yet</p>`;
     $("topo-b").innerHTML = lanes.map(l => laneNode(l, "b")).join("");
@@ -1782,6 +1785,10 @@ function renderTopo() {
     D.topoKey = width > 0 ? key : "";
     renderTicker(false);
     applyHover();
+    // Keyboard focus stays on its lane, as in renderRollup.
+    const node = at && [...document.querySelectorAll(".lane-node")].find(n =>
+      n.dataset.lane === at.dataset.lane && n.classList.contains("side-a") === at.classList.contains("side-a"));
+    if (node) node.focus({ preventScroll: true });
   }
   const fl = $("topo-fields"), ms = $("topo-ms");
   if (fl) fl.textContent = D.fields;
@@ -1894,7 +1901,7 @@ function renderVitals(d) {
       (s.denied || 0) + " unauthorised · " + (s.blocked || 0) + " locked out" +
       (s.limited ? " · " + s.limited + " rate limited" : "")],
     ["Upstream failures", fmtCount(s.server_err), s.server_err ? "bad" : "",
-      (s.upstream_err ? fmtCount(s.upstream_err) + " " : "") + "could not be delivered"],
+      "5xx answers and failed forwards" + (s.upstream_err ? " · " + fmtCount(s.upstream_err) + " as 502" : "")],
     ["Translation warnings", fmtCount(s.warnings), s.warnings ? "warn" : "", "collisions or unconverted values"],
     ["Data relayed", fmtBytes((s.req_bytes || 0) + (s.resp_bytes || 0)), "",
       fmtBytes(s.req_bytes) + " in · " + fmtBytes(s.resp_bytes) + " out"],
