@@ -188,7 +188,7 @@ Errors are a stable envelope: `{"error": "<human>", "code": "<machine>"}`.
 | `429` | `account_locked` | tripwire lockout; `Retry-After` says when to return |
 | `429` | `rate_limited` | that side's [rate limit](#rate-limits) is spent; `Retry-After` says when to return |
 | `502` | `no_target` / `upstream_failed` / `upstream_read` / `upstream_oversize` / `bad_target` / `upstream_invalid` | destination problems. The reason is in the activity log and on the audit trail, never in the answer. The destination may have received the request and acted on it, except with `no_target` and `bad_target`; `upstream_invalid` is a response refused by strict transforms or by the [array](#arrays) rules |
-| `400` and up | `upstream_invalid` | the destination refused the request, and its answer cannot be shown because it does not fit the map. The status and `Retry-After` are the destination's own |
+| `400` and up | `upstream_invalid` / `upstream_read` / `upstream_oversize` | the destination refused the request, and its answer cannot be shown because it does not fit the map, broke off, or is over `-max-body`. The status and `Retry-After` are the destination's own |
 | `500` | `internal` | encode failure or recovered panic |
 
 Every route answers with this envelope, including unknown paths and wrong methods. The exceptions are redirects (`/` and `/admin` lead to the console, and a path that contains `//` or `..` leads to its cleaned form) and the plain-text error that Go's HTTP server sends for a request it will not read (malformed, more than 64 KiB of headers, or more than 500 of them).

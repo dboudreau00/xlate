@@ -668,8 +668,22 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	entry.Upstream = resp.StatusCode
 	// From here on the destination has the request and may have acted on it, so
 	// an answer that cannot be relayed still leaves a record.
+	//
+	// The caller gets a 502 for it, unless the destination refused the request.
+	// That refusal keeps its status and its Retry-After: as a 502 it would look
+	// like a failure worth trying again.
+	withheld := func() int {
+		if resp.StatusCode < 400 {
+			return http.StatusBadGateway
+		}
+		if ra := resp.Header.Get("Retry-After"); ra != "" {
+			w.Header().Set("Retry-After", ra)
+		}
+		return resp.StatusCode
+	}
 	unusable := func(kind, code, msg string) {
-		fail(http.StatusBadGateway, code, msg)
+		fail(withheld(), code, msg)
+		entry.Err = msg // a 4xx has none by itself, and would look relayed
 		s.auditEmit("account:"+id, "ingest.error", map[string]any{
 			"account": id, "dir": dirStr, "method": method, "kind": kind, "upstream": resp.StatusCode,
 		})
@@ -700,16 +714,9 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// destination has already acted on the request, so this cannot undo it. It
 	// keeps a value in the wrong representation, or the destination's own field
 	// names, from reaching the caller, who is told that the answer was unusable
-	// and nothing about it. An answer that itself refuses the request keeps its
-	// status: as a 502 it would look like a failure worth trying again.
+	// and nothing about it.
 	refuse := func(reason string, fields []string, why string) {
-		status := http.StatusBadGateway
-		if resp.StatusCode >= 400 {
-			status = resp.StatusCode
-			if ra := resp.Header.Get("Retry-After"); ra != "" {
-				w.Header().Set("Retry-After", ra)
-			}
-		}
+		status := withheld()
 		entry.Status, entry.Err = status, why
 		detail := map[string]any{
 			"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": reason, "upstream": resp.StatusCode,

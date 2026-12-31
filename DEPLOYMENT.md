@@ -678,7 +678,7 @@ Ask for the `code` in the response body, then find the request under **Activity*
 | `upstream_failed` (502) | no answer came from the destination | the **Activity** row has the reason: DNS, timeout, refused connection. After a timeout or a broken connection **the destination may have acted**, so check there before anyone retries without an `Idempotency-Key` |
 | `upstream_failed` (502), with `certificate signed by unknown authority` under **Activity** | the destination's certificate is self-signed or from a private authority | install its root certificate and restart, see [step 6](#a-destination-with-its-own-certificate-authority) |
 | `upstream_read`, `upstream_oversize`, `upstream_invalid` (502) | it answered, but the answer broke off, was over `-max-body`, or did not fit the map | **the destination may have acted.** Check there before anyone retries |
-| `upstream_invalid` with another status, 400 or above | the destination refused the request. The status is its own, and its answer is withheld because it does not fit the map | ask the destination what it objects to |
+| the same three with another status, 400 or above | the destination refused the request. The status is its own, and its answer is withheld because it broke off, was too long or does not fit the map | ask the destination what it objects to |
 | an HTML page, not JSON | nginx answered, not xlate: a rate limit, a body over `client_max_body_size`, or xlate is down | look in the nginx access log |
 
 ### Someone keeps locking an account
