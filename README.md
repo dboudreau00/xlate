@@ -620,3 +620,7 @@ Six suites, all in `package main`:
 Plus `tutorial_verify_test.go` (build tag `tutorial`), which reads the commands out of [TUTORIAL.md](TUTORIAL.md), sends them to a real server, and fails if an answer is not the one the document shows. Run `make docs-check` after changing anything user-visible; documentation that lies is worse than documentation that is missing. And [livetest/](livetest/README.md), a module of its own, which runs the binary between two partners and checks what each of them received. The console has no automated test.
 
 Statement coverage is about 92%; `main()` is the only function with none, and the end-to-end suite covers it behaviourally. The e2e suite is tagged `e2e` so it stays out of `make test`: it is slower and it shells out to `go build`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

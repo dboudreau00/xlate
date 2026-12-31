@@ -4,6 +4,10 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+### Added
+
+- A license: MIT.
+
 ## [0.5.4] - 2026-12-31
 
 ### Changed
