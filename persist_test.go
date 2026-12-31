@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -144,6 +146,53 @@ func TestPersistWritesAreAtomicAndComplete(t *testing.T) {
 	// No temp file left behind.
 	if _, err := os.Stat(s.path + ".tmp"); err == nil {
 		t.Error("a .tmp file survived a successful write")
+	}
+}
+
+// Without both syncs a power cut can leave the new name on a file that never
+// reached the disk, or the old name after the change was confirmed. Nothing
+// else shows that one is missing.
+func TestASaveIsSyncedBeforeAndAfterTheRename(t *testing.T) {
+	s := newStore(t)
+	accountsIn := func(path string) int {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return 0
+		}
+		var st State
+		if err := json.Unmarshal(b, &st); err != nil {
+			t.Errorf("%s is not whole: %v", filepath.Base(path), err)
+		}
+		return len(st.Accounts)
+	}
+	var steps []string
+	s.syncFn = func(f *os.File) error {
+		steps = append(steps, f.Name())
+		switch f.Name() {
+		case s.path + ".tmp":
+			if accountsIn(f.Name()) != 1 || accountsIn(s.path) != 0 {
+				t.Error("the file has to be synced when it is written and before it is in place")
+			}
+		case filepath.Dir(s.path):
+			if accountsIn(s.path) != 1 {
+				t.Error("the directory was synced before the rename")
+			}
+		}
+		return nil
+	}
+	if _, err := s.Create(asInput(Account{ID: "acme"})); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{s.path + ".tmp", filepath.Dir(s.path)}; !slices.Equal(steps, want) {
+		t.Errorf("synced %q, want %q", steps, want)
+	}
+	// Contents that did not reach the disk are not put in place of the old ones.
+	s.syncFn = func(*os.File) error { return io.ErrShortWrite }
+	if _, err := s.Create(asInput(Account{ID: "ghost"})); err == nil {
+		t.Error("a failed sync was taken for a save")
+	}
+	if n := accountsIn(s.path); n != 1 || s.Count() != 1 {
+		t.Errorf("after a failed sync: %d accounts on disk, %d in memory, want 1", n, s.Count())
 	}
 }
 

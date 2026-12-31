@@ -102,6 +102,35 @@ func TestMisconfiguredFirstStartIsRefused(t *testing.T) {
 	}
 }
 
+// Alerts nobody can check are better than none, so it starts, and says so.
+func TestAnUnsignedWebhookIsWarnedAbout(t *testing.T) {
+	t.Setenv("XLATE_ALERT_SECRET", "")
+	hook := []string{"-alert-webhook", "https://ops.example/hook"}
+	if in := start(t, hook...); !strings.Contains(in.log.String(), "WARNING: alert webhook is unsigned") {
+		t.Errorf("no warning:\n%s", in.log.String())
+	}
+	if in := start(t, append(hook, "-alert-secret", "test-alert-secret-0001")...); strings.Contains(in.log.String(), "unsigned") {
+		t.Errorf("a warning with a secret set:\n%s", in.log.String())
+	}
+}
+
+// Where egress needs a proxy, a gateway that ignores it delivers nothing.
+func TestForwardsGoThroughTheConfiguredProxy(t *testing.T) {
+	proxy := newUpstream()
+	defer proxy.Close()
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	in := start(t)
+	// The name resolves nowhere, so an answer can only have come from the proxy.
+	acct := mkAccount(t, in, map[string]any{"id": "x", "b": map[string]any{"target_url": "http://dest.invalid/hook"},
+		"map": []map[string]any{{"a": "id", "b": "ref"}}})
+	st, _, b := do(t, "POST", in.base+"/t/x/a2b", inboundToken(acct, "a"), map[string]any{"id": "1"}, nil)
+	got, hdr, _ := proxy.got()
+	if st != 200 || got["ref"] != "1" || !strings.HasPrefix(hdr.Get("User-Agent"), "xlate/") {
+		t.Errorf("got %d %s, the proxy saw %v %v", st, b, got, hdr)
+	}
+}
+
 // Starting a second copy by hand is an easy mistake. It must fail without
 // touching the running instance's trail.
 func TestSecondInstanceLeavesTheTrailAlone(t *testing.T) {

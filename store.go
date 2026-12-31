@@ -184,6 +184,8 @@ type Store struct {
 	// retired is the hash of the inbound token each side had before its present
 	// one, by retiredKey. In memory only, so a restart forgets it.
 	retired map[string][sha256.Size]byte
+
+	syncFn func(*os.File) error // (*os.File).Sync; a test swaps it
 }
 
 // OpenStore reads the state file. A document xlate cannot have written is an
@@ -193,7 +195,7 @@ func OpenStore(path string) (*Store, error) {
 	// A save puts a new file in place of the old one. In place of a link, it
 	// would leave the file the link leads to behind, credentials included.
 	path = followLinks(path)
-	s := &Store{path: path, state: State{Version: stateVersion}, retired: map[string][sha256.Size]byte{}}
+	s := &Store{path: path, state: State{Version: stateVersion}, retired: map[string][sha256.Size]byte{}, syncFn: (*os.File).Sync}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil // first run; file materializes on first write
@@ -350,7 +352,7 @@ func (s *Store) persistLocked() error {
 		os.Remove(tmp)
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := s.syncFn(f); err != nil {
 		f.Close()
 		os.Remove(tmp)
 		return err
@@ -369,7 +371,7 @@ func (s *Store) persistLocked() error {
 		dir = "."
 	}
 	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
+		_ = s.syncFn(d)
 		_ = d.Close()
 	}
 	return nil
