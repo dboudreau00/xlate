@@ -1118,7 +1118,7 @@ document.querySelectorAll("[data-rotate]").forEach(b => b.addEventListener("clic
 /* mapping grid */
 const DATE_FMTS = ["rfc3339", "rfc3339nano", "date", "datetime", "rfc1123", "unix", "unix_ms"];
 function fmtCtl(i, side, val) {
-  const custom = val !== undefined && val !== "" && !DATE_FMTS.includes(val);
+  const custom = !DATE_FMTS.includes(val);   // an empty one is still to be typed
   return `<select data-i="${i}" data-tside="${side}">` +
     DATE_FMTS.map(f => `<option value="${f}"${f === val ? " selected" : ""}>${f}</option>`).join("") +
     `<option value="__custom"${custom ? " selected" : ""}>custom…</option></select>` +
@@ -1365,12 +1365,12 @@ function renderDiscovery() {
 function addPairFromDiscovery(path, dir) {
   const key = dir === "a2b" ? "a" : "b";
   if (S.E.map.some(p => p[key] === path)) { toast(`"${path}" is already mapped`); return; }
-  const blank = S.E.map.find(p => !p.a && !p.b);
-  if (blank) blank[key] = path; else S.E.map.push({ a: key === "a" ? path : "", b: key === "b" ? path : "" });
+  let at = S.E.map.findIndex(p => !p.a && !p.b);
+  if (at < 0) at = S.E.map.push({ a: "", b: "" }) - 1;
+  S.E.map[at][key] = path;
   renderMapRows();
   toast(`Added ${path} — fill in the other side, then Save`);
-  const rows = $("map-rows").querySelectorAll(key === "a" ? ".ib" : ".ia");
-  if (rows.length) rows[rows.length - 1].focus();
+  $("map-rows").querySelectorAll(key === "a" ? ".ib" : ".ia")[at].focus();
 }
 
 const setDiscovery = (minutes) => discover({ method: "POST", body: JSON.stringify({ minutes }) },
