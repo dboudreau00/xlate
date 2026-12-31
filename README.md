@@ -424,7 +424,7 @@ xlate -verify-audit /var/log/xlate/trail.jsonl
 # audit chain OK: 13 records, tail 5dc072ac0ffb…
 ```
 
-Extra text after a record, or a field xlate does not write, fails verification too.
+Extra text after a record, a field xlate does not write, or one that is there twice fails verification too.
 
 Restarts extend the chain (the tail is recovered on open), so one file spans process lifetimes. A last line that a crash cut short is removed at the start. Every complete line stays, however damaged: xlate logs which one is not a record, goes on after it, and the trail does not verify any more, which is right. Security-relevant events (`tripwire.*`, `account.*`, `alert.*`, `server.*`, `admin.*`, denials) are on disk (fsynced) before the request moves on, and concurrent ones share an fsync; routine `ingest.ok` records are written without one and rely on the OS.
 

@@ -115,6 +115,59 @@ func TestTheVerifierOnDamagedTrails(t *testing.T) {
 	}
 }
 
+// Written by 0.5.2: escapes, a character of two bytes, and structs whose fields are
+// not in the order the hash takes them in. An archive has to go on verifying.
+const trailOf052 = `{"seq":1,"time":"2026-12-31T16:50:31.5342277Z","actor":"system","event":"server.start","detail":{"accounts":2,"listen":":8080","trip_threshold":5,"version":"0.5.2"},"prev":"0000000000000000000000000000000000000000000000000000000000000000","hash":"785879b3a192ab9e3423102ccb44dd1196b2c8637fb21a88e555dfc3d9abbb06"}
+{"seq":2,"time":"2026-12-31T16:50:31.5372276Z","actor":"admin","event":"account.create","detail":{"a_methods":["GET","POST"],"account":"acme","b_target":"","enabled":true,"map_size":0,"name":"Acé \u003cb\u003e\u0026\u2028\"\\\t�"},"prev":"785879b3a192ab9e3423102ccb44dd1196b2c8637fb21a88e555dfc3d9abbb06","hash":"b2409d33055b757aa25711ac2bab6eae6fe6284468d64e42ae4ffc55b19f929f"}
+{"seq":3,"time":"2026-12-31T16:50:31.5392275Z","actor":"account:acme","event":"ingest.denied","detail":{"account":"acme","dir":"a2b","ip":"2001:db8::1","reason":"retired_token"},"prev":"b2409d33055b757aa25711ac2bab6eae6fe6284468d64e42ae4ffc55b19f929f","hash":"ff4ebe7f5967d2f1b5c65789112b236b564c64ab3cc7b028b0f65eb95a5de30e"}
+{"seq":4,"time":"2026-12-31T16:50:31.5402275Z","actor":"system","event":"tripwire.trip","detail":{"account":"acme","count":6,"top_ips":[{"ip":"203.0.113.9","count":5},{"ip":"192.0.2.1","count":1}],"trip_number":1},"prev":"ff4ebe7f5967d2f1b5c65789112b236b564c64ab3cc7b028b0f65eb95a5de30e","hash":"335ce0537b09b56103fe63073ce7b6df8525017d6ddc6e5d04ae6aef7e48bcaa"}
+`
+
+func verifyText(t *testing.T, trail string) error {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "trail.jsonl")
+	if err := os.WriteFile(p, []byte(trail), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return VerifyAudit(p, io.Discard)
+}
+
+// A line that says something else to whoever reads it, and that the decoder reads
+// as it was: the hash is right, and so is the tail that was noted off the host.
+func TestAnEditThatKeepsTheHashIsFound(t *testing.T) {
+	if err := verifyText(t, trailOf052); err != nil {
+		t.Fatalf("a trail of an earlier version: %v", err)
+	}
+	for name, edit := range map[string][2]string{
+		"a field twice":                    {`"event":"ingest.denied"`, `"event":"ingest.ok","event":"ingest.denied"`},
+		"a field twice, escaped":           {`"event":"ingest.denied"`, `"\u0065vent":"ingest.ok","event":"ingest.denied"`},
+		"a field in capitals as well":      {`"event":"ingest.denied"`, `"EVENT":"ingest.ok","event":"ingest.denied"`},
+		"a field in capitals only":         {`"event":"ingest.denied"`, `"Event":"ingest.denied"`},
+		"a field of the detail twice":      {`"ip":"2001:db8::1"`, `"ip":"192.0.2.9","ip":"2001:db8::1"`},
+		"a field further down twice":       {`"ip":"203.0.113.9"`, `"ip":"192.0.2.9","ip":"203.0.113.9"`},
+		"a field that is not in the trail": {`"event":"ingest.denied"`, `"event":"ingest.denied","note":""`},
+	} {
+		bad := strings.Replace(trailOf052, edit[0], edit[1], 1)
+		if bad == trailOf052 {
+			t.Fatalf("%s: nothing replaced", name)
+		}
+		if err := verifyText(t, bad); err == nil || !strings.Contains(err.Error(), "unparseable record") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// However deep a line goes, the verifier comes back.
+func TestTheVerifierOnADeepLine(t *testing.T) {
+	deep := strings.Repeat("[", 400_000)
+	if err := verifyText(t, `{"detail":{"x":`+deep+"\n"); err == nil {
+		t.Error("verified")
+	}
+	if err := verifyText(t, `{"detail":{"x":`+deep+strings.Repeat("]", 400_000)+"}}\n"); err == nil {
+		t.Error("verified")
+	}
+}
+
 func TestATrailHasToBeAFile(t *testing.T) {
 	dir := t.TempDir()
 	for path, ok := range map[string]bool{"": true, filepath.Join(dir, "new.jsonl"): true, dir: false, os.DevNull: false} {
