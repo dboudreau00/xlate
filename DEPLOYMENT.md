@@ -35,7 +35,7 @@ You need:
 
 Two rules hold for the whole life of the deployment:
 
-- **One running xlate per state file and audit trail.** Two copies on the same files overwrite each other. On one server a second copy refuses to start, on whatever port: xlate holds a lock on both files, in an empty `.lock` file beside each. Leave those files there. Do not count on the lock where two containers or two servers share the files.
+- **One running xlate per state file and audit trail.** Two copies on the same files overwrite each other. On one server a second copy refuses to start, on whatever port: xlate holds a lock on both files, in an empty `.lock` file beside each. Leave those files there. The lock also holds between containers on one Docker host that share a volume or a directory. Do not count on it where two servers share the files.
 - **The state file is the deployment.** Every account, map and credential is in it, in plaintext. Treat a copy of it like a password vault.
 
 ## 2. Install

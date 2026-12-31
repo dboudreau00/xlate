@@ -8,6 +8,10 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 - A license: MIT.
 
+### Changed
+
+- The deployment guide says that the file lock holds between containers on one Docker host. It was not tested before.
+
 ## [0.5.4] - 2026-12-31
 
 ### Changed
