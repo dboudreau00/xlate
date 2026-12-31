@@ -673,7 +673,7 @@
       <label class="toggle"><input type="checkbox" id="log-auto"><span class="track"></span>Auto-refresh</label>
       <button class="btn small" id="btn-logs">Refresh</button>
     </div>
-    <p class="hint" style="margin:-6px 0 12px">Metadata only: payload bodies are never recorded. Newest first, last <span id="log-cap"></span> requests held in memory.</p>
+    <p class="hint" style="margin:-6px 0 12px">Metadata only: payload bodies are never recorded. Newest first, last <span id="log-cap"></span> requests held in memory<span id="log-cut"></span>.</p>
     <div class="card" style="padding:0">
       <div class="tablewrap"><table>
         <thead><tr>
@@ -853,11 +853,12 @@ function showView(name) {
   if (name === "dashboard") startDashPoll();
   else { stopDashPoll(); setHover(null); }
 }
-document.querySelectorAll("[data-tab]").forEach(b => b.addEventListener("click", () => {
+document.querySelectorAll("[data-tab]").forEach(b => b.addEventListener("click", async () => {
   showView(b.dataset.tab);
   if (b.dataset.tab === "dashboard") loadDash();
   if (b.dataset.tab === "accounts") loadAccounts();
-  if (b.dataset.tab === "activity") loadLogs();
+  // The filter lists the accounts there are now, and says which rows to ask for.
+  if (b.dataset.tab === "activity") { await loadAccounts(); loadLogs(); }
 }));
 
 /* The underline under the active tab slides between tabs rather than
@@ -923,9 +924,9 @@ async function loadAccounts() {
     tr.addEventListener("keydown", e => { if (e.key === "Enter") openEditor(a.id); });
     tb.appendChild(tr);
   }
-  // keep the activity filter in sync
+  // Keep the activity filter in sync. An account that is gone leaves it at all.
   const sel = $("log-account");
-  const cur = sel.value;
+  const cur = S.accounts.some(a => a.id === sel.value) ? sel.value : "";
   sel.innerHTML = '<option value="">All accounts</option>' +
     S.accounts.map(a => `<option value="${esc(a.id)}">${esc(a.id)}</option>`).join("");
   sel.value = cur;
@@ -1546,14 +1547,16 @@ function stClass(c) {
   if (!c) return "";
   return c < 300 ? "st-2xx" : c < 400 ? "st-3xx" : c < 500 ? "st-4xx" : "st-5xx";
 }
+const LOG_ROWS = 1000;   // the server gives up to 5000, which take a second to draw at every poll
 async function loadLogs() {
   try {
     const q = $("log-account").value;
-    const r = await api("/api/admin/logs?limit=200" + (q ? "&account=" + encodeURIComponent(q) : ""));
+    const r = await api("/api/admin/logs?limit=" + LOG_ROWS + (q ? "&account=" + encodeURIComponent(q) : ""));
     if ($("log-account").value !== q) return;   // another account was picked meanwhile
     dropError("logs");
     const rows = r.entries || [];
     $("log-cap").textContent = r.size;
+    $("log-cut").textContent = rows.length < LOG_ROWS || r.size <= LOG_ROWS ? "" : `, the newest ${rows.length} shown`;
     $("log-empty").classList.toggle("hidden", rows.length > 0);
     $("log-body").innerHTML = rows.map(e => {
       // Not an else-chain of two: tripwire bookkeeping entries carry
