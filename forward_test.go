@@ -801,6 +801,75 @@ func TestAnAnswerInAnotherEncodingKeepsItsLabel(t *testing.T) {
 	}
 }
 
+// A document is told by how it opens, and three things hid that: several marks or
+// a line end before one, UTF-16, and brotli that stores a short text as it is. It
+// crossed in the destination's names without a word, under strict too.
+func TestADocumentBehindMarksOrInAnotherEncodingIsNotMissed(t *testing.T) {
+	utf16 := func(s string, mark string, big bool) string {
+		b := []byte(mark)
+		for _, c := range []byte(s) {
+			if big {
+				b = append(b, 0, c)
+			} else {
+				b = append(b, c, 0)
+			}
+		}
+		return string(b)
+	}
+	label, sent := "", ""
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if label != "" {
+			w.Header().Set("Content-Encoding", label)
+		}
+		answerJSON(w, sent)
+	}))
+	defer up.Close()
+	ts := newAPI(t)
+	for _, id := range []string{"lax", "strict"} {
+		doc := mtDoc(id, newMtPartner(t), &mtPartner{Server: up}, nil, nil)
+		doc["strict_transforms"] = id == "strict"
+		mustCreate(t, ts, doc)
+	}
+	const doc, mark = `{"payment_proof":"P-1"}`, "\ufeff"
+	const stored = "\x60\x01\x10" + doc + "\x03" // brotli, window 16
+	for _, tc := range []struct {
+		name, label, body, want string // want "" is an answer that cannot be read
+	}{
+		{"two marks", "", mark + mark + doc, `{"payment_id":"P-1"}`},
+		{"a line end and a mark", "", "\r\n" + mark + " " + doc, `{"payment_id":"P-1"}`},
+		{"marks and a label that is wrong", "utf-8", mark + mark + doc, `{"payment_id":"P-1"}`},
+		{"an escaped control character", "utf-8", `{"payment_proof":"\u0001"}`, `{"payment_id":"\u0001"}`},
+		{"a raw DEL, which JSON allows", "utf-8", "{\"payment_proof\":\"\x7f\"}", "{\"payment_id\":\"\x7f\"}"},
+		{"UTF-16 LE", "", utf16(doc, "\xff\xfe", false), ""},
+		{"UTF-16 BE", "", utf16(doc, "\xfe\xff", true), ""},
+		{"UTF-16 LE without a mark", "", utf16(doc, "", false), ""},
+		{"UTF-16 BE without a mark", "", utf16("\n "+doc, "", true), ""},
+		{"brotli that is valid UTF-8", "br", stored, ""},
+		{"a page in UTF-16", "", utf16("<html>", "\xff\xfe", false), utf16("<html>", "\xff\xfe", false)},
+		{"a mark and text", "", mark + mark + "OK", mark + mark + "OK"},
+		{"text with a form feed", "", "a\fb", "a\fb"},
+		{"text under a wrong label", "utf-8", "one\ttwo\r\n", "one\ttwo\r\n"},
+		{"only marks", "", mark + "\n" + mark, mark + "\n" + mark},
+	} {
+		label, sent = tc.label, tc.body
+		lax, strict := call(t, ts, "POST", "/t/lax/a2b", mtAIn, `{}`), call(t, ts, "POST", "/t/strict/a2b", mtAIn, `{}`)
+		if tc.want != "" {
+			for _, r := range []apiResp{lax, strict} {
+				if r.status != 200 || string(r.body) != tc.want || r.hdr.Get("X-Xlate-Warnings") != "" || r.hdr.Get("Content-Encoding") != "" {
+					t.Errorf("%s: got %d %v %q", tc.name, r.status, r.hdr, r.body)
+				}
+			}
+			continue
+		}
+		if lax.status != 200 || string(lax.body) != tc.body || lax.hdr.Get("X-Xlate-Warnings") != "1" || lax.hdr.Get("Content-Encoding") != tc.label {
+			t.Errorf("%s: got %d %v %q", tc.name, lax.status, lax.hdr, lax.body)
+		}
+		if strict.status != 502 || strict.json(t)["code"] != "upstream_invalid" || strict.hdr.Get("Content-Encoding") != "" {
+			t.Errorf("%s, strict: got %d %v %q", tc.name, strict.status, strict.hdr, strict.body)
+		}
+	}
+}
+
 // What is not UTF-8 is not JSON. The decoder puts U+FFFD in its place without a
 // word, so a name in Latin-1 arrived altered.
 // Some servers write the character set into Content-Encoding, or "none". The

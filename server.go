@@ -20,7 +20,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 type Server struct {
@@ -745,17 +744,17 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	outResp := respBody
 	rooted := addressesRoot(acct.Map, dir.Reverse())
 	// A byte order mark is not part of the document, and the decoder refuses it.
-	doc := bytes.TrimPrefix(respBody, utf8BOM)
+	doc := trimMarks(respBody)
 	// Compressed in a way net/http did not ask for and does not undo, a body
 	// cannot be told apart from a document, let alone read. The label alone does
 	// not say so: some servers put the character set there, or "none". Text is
 	// not compressed, and what is compressed is not text.
 	encoding := resp.Header.Get("Content-Encoding")
-	unread := encoding != "" && !strings.EqualFold(encoding, "identity") && !utf8.Valid(respBody)
+	unread := encoding != "" && !strings.EqualFold(encoding, "identity") && notText(respBody)
 	if unread {
 		w.Header().Set("Content-Encoding", encoding)
 	}
-	if first := leadingByte(doc); !unread && (first == '{' || (rooted && first == '[')) {
+	if first := openingByte(doc); !unread && (first == '{' || (rooted && first == '[')) {
 		free, ok := s.work.take(r.Context(), len(doc))
 		if !ok {
 			s.hungUp(w, &entry, id, dirStr, method)
