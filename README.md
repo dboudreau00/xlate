@@ -291,13 +291,14 @@ A pair may carry `"transform": {"kind": "date", "a_format": ..., "b_format": ...
 
 Formats: named (`rfc3339`, `rfc3339nano`, `date`, `datetime`, `rfc1123`), epoch (`unix`, `unix_ms`: accepted as number or string, rendered as a JSON number), or any raw Go reference layout (`02/01/2006 15:04`).
 
-- **A time without an offset is UTC, in both directions.** `2026-08-06T23:30:00-05:00` goes out as `2026-08-07 04:30:00` in the format `datetime`, and comes back as the same instant. `rfc1123` is always written in UTC.
+- **A time without an offset is UTC, in both directions.** `2026-08-06T23:30:00-05:00` goes out as `2026-08-07 04:30:00` in the format `datetime`, and comes back as the same instant. `rfc1123` is always written in UTC, and so is any layout with a zone name (`MST`). A layout with room for whole hours only (`-07`) gets a time whose offset has minutes, such as `+05:30`, in UTC.
 - **A date alone is a day in the sender's calendar.** The same value goes out as `2026-08-06` in the format `date`.
 - **Of zone names only `UTC` and `GMT` are read.** `EST` or `IST` does not say which offset it means, so such a value fails, unless the layout has the offset beside it.
 - **`null` crosses as `null`,** without a warning, strict or not.
 - A year outside 1 to 9999 fails. It usually means that milliseconds came where the map says seconds.
+- **A year of two digits is read as 1969 to 2068.** A layout such as `060102` or `02/01/06` writes 1950 as `50`, which is read back as 2050, without a warning. For birth dates, agree on a format with four digits.
 
-Formats are validated when the account is saved, not when traffic arrives. A layout must round-trip a whole calendar date. This rejects the two things people actually type, `YYYY-MM-DD` (a strptime/moment.js habit; Go's `Format` treats it as a literal) and `iso8601` (Go reads the `1` as a month, so it formats and parses happily while encoding nothing), along with partial layouts like `2006` or `15:04:05` that would invent a date on the way back, and a 12-hour clock without AM or PM, where the afternoon would come back as the morning. Without this check a typo is accepted at save time and then fails open on **every** request forever.
+Formats are validated when the account is saved, not when traffic arrives. A layout must round-trip a whole calendar date. This rejects the two things people actually type, `YYYY-MM-DD` (a strptime/moment.js habit; Go's `Format` treats it as a literal) and `iso8601` (Go reads the `1` as a month, so it formats and parses happily while encoding nothing), along with partial layouts like `2006` or `15:04:05` that would invent a date on the way back, and a 12-hour clock without AM or PM, where the afternoon would come back as the morning. It also rejects the offset of a sample value (`2006-01-02T15:04:05-05:00`), because Go reads the `05` as the seconds: write `-07:00`, or `Z07:00` where UTC is written `Z`. A `Z` or `+00:00` as plain text is accepted, for values that are always in UTC. Without this check a typo is accepted at save time and then fails open on **every** request forever.
 
 Parse failures at request time **fail open** by default: the value forwards untransformed and the failure surfaces as a warning (`X-Xlate-Warnings` + logs), on the request leg and the return leg alike. Rejecting a whole request over one bad date is the worse default for a pass-through gateway, so failing closed is a per-account switch.
 
@@ -371,7 +372,7 @@ $ curl -sX POST localhost:8080/api/admin/accounts -H "Authorization: Bearer $TOK
 | `rate_limit_per_min` | integer 0–1 000 000; `0`/omitted means no limit; omitted on `PUT` keeps the stored value |
 | `map` | ≤ 500 pairs; both sides required per row; no duplicate or parent/child paths per side; array rows pair one array with one array (see [Arrays](#arrays)) |
 | `map[].{a,b}` | ≤ 256 chars, ≤ 16 segments, no empty segment, no leading/trailing dot; the only bracket form is one `[]` per path, as in `lines[].sku` (or `[].sku` for a body that is itself an array), with `[]` on both sides of a row or neither |
-| `map[].transform` | `kind` must be `date`; both formats must be a known name, an epoch, or a round-tripping Go layout, with AM or PM if its clock has 12 hours |
+| `map[].transform` | `kind` must be `date`; both formats must be a known name, an epoch, or a round-tripping Go layout, with AM or PM if its clock has 12 hours, and an offset, if any, in a form Go knows (`-07:00`, `-0700`, `Z07:00`) |
 
 ## Field discovery
 

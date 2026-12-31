@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -426,6 +427,10 @@ func validateDateFormat(f string) error {
 	// that drops the year, month or day silently rewrites every value
 	// that passes through it — converting to an epoch would invent a
 	// date. Requiring a lossless round trip of Y/M/D catches both.
+	if off := copiedOffset(f, parsed); off != "" {
+		return fmt.Errorf("layout %q has the offset of an example, %s, which Go reads as other parts of the date or as plain text; "+
+			"write it as -07:00, or as Z07:00 where UTC is written Z", f, off)
+	}
 	py, pm, pd := parsed.Date()
 	wy, wm, wd := probeMoment.Date()
 	if py != wy || pm != wm || pd != wd {
@@ -437,7 +442,57 @@ func validateDateFormat(f string) error {
 		return fmt.Errorf("layout %q has a 12-hour clock and no AM or PM, so an evening reads back as a morning; "+
 			"write the hour as 15, or add PM", f)
 	}
+	// 01 and 02 are the month and the day, wherever they stand. A clock that
+	// loses its hour, or the minute between hour and second, was written with them.
+	if hasClock(f) && (parsed.Hour() != probeMoment.Hour() ||
+		parsed.Second() == probeMoment.Second() && parsed.Minute() != probeMoment.Minute()) {
+		return fmt.Errorf("layout %q has a time of day that does not read back; "+
+			"the hour is 15 (or 03 with PM), the minute 04 and the second 05", f)
+	}
 	return nil
+}
+
+// Offsets as they stand in a value: with minutes anywhere, by the hour alone at
+// the end.
+var offsetShapes = []*regexp.Regexp{
+	regexp.MustCompile(`([+-](?:0[0-9]|1[0-4]):?(?:00|30|45))(?:[^0-9]|$)`),
+	regexp.MustCompile(`([+-](?:0?[0-9]|1[0-4]))$`),
+}
+
+// copiedOffset returns the offset in layout f that was copied from a sample value
+// ("2006-01-02T15:04:05-05:00"), or "". Go takes its digits for the seconds, the
+// month or the day, or for plain text, and what it then writes it also reads
+// back, so the round trip does not show it. But the layout says everything it
+// has to say without it. Where it does not, those digits are a part of the date
+// ("15:04 02-01"). parsed is the probe as f reads it back.
+//
+// A literal +00:00 is right: xlate writes UTC there.
+func copiedOffset(f string, parsed time.Time) string {
+	for i, shape := range offsetShapes {
+		for _, at := range shape.FindAllStringSubmatchIndex(f, -1) {
+			off := f[at[2]:at[3]]
+			switch strings.ReplaceAll(off, ":", "") {
+			case "-07", "-0700", "+0", "-0", "+00", "-00", "+0000", "-0000":
+				continue
+			}
+			rest := f[:at[2]] + f[at[3]:]
+			back, err := time.Parse(rest, probeMoment.Format(rest))
+			if err != nil {
+				continue
+			}
+			// With :00 behind them or a plus before them the digits are an offset
+			// even in a layout without seconds, which "15:04-05:00" seems to have.
+			same := back.Equal(parsed)
+			if i == 0 || off[0] == '+' {
+				same = back.YearDay() == parsed.YearDay() && back.Year() == parsed.Year() &&
+					(back.Hour() == parsed.Hour() || back.Hour() == probeMoment.Hour())
+			}
+			if same {
+				return off
+			}
+		}
+	}
+	return ""
 }
 
 // documentedFormats are the named formats the README advertises. Kept

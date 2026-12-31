@@ -418,6 +418,33 @@ func TestAnAccountThatBreaksARuleIsServedWithAWarning(t *testing.T) {
 	}
 }
 
+// The same for a layout with the offset of an example, which could be saved up to
+// 0.5.3: refused from now on, and served as before where it is already there.
+func TestAStoredLayoutWithACopiedOffsetKeepsWorking(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	const doc = `{"version":1,"accounts":[{"id":"old","enabled":true,"a":{"inbound_token":"review-inbound-a-0001"},"b":{"inbound_token":"review-inbound-b-0001"},` +
+		`"map":[{"a":"at","b":"when","transform":{"kind":"date","a_format":"rfc3339","b_format":"2006-01-02T15:04:05-08:00"}}]}]}`
+	if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := captureLog(t)
+	s, err := OpenStore(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := logs.String(); strings.Count(out, "WARNING") != 1 || !strings.Contains(out, "[map[0].transform.b_format]") {
+		t.Errorf("want one warning that names the format:\n%s", out)
+	}
+	a, _ := s.Get("old")
+	res := Translate(map[string]any{"at": "2026-08-06T10:30:45Z"}, a.Map, AtoB, TranslateOptions{Strict: true})
+	if res.Applied != 1 || res.Warned != 0 || res.Out["when"] != "2026-08-06T10:30:45-08:00" {
+		t.Errorf("it no longer converts as it did: %+v", res)
+	}
+	if _, _, err := s.Update(asInput(*a)); err == nil || !strings.Contains(err.Error(), "-07:00") {
+		t.Errorf("saving it again: %v", err)
+	}
+}
+
 // A corrupt state file must stop the process rather than silently start
 // with no accounts and begin refusing live traffic.
 func TestOpenStoreRejectsCorruptState(t *testing.T) {

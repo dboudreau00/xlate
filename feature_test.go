@@ -155,6 +155,52 @@ func TestDatesKeepTheirInstant(t *testing.T) {
 	}
 }
 
+// A layout with room for whole hours only, or with a zone's name beside the
+// offset, wrote +05:30 as +05 and -05:00 as "-0500 -0500". The first came back
+// half an hour off, and nothing could read the second.
+func TestAnOffsetTheLayoutCannotHoldIsWrittenInUTC(t *testing.T) {
+	for _, tc := range [][3]string{
+		{"2006-01-02 15:04:05-07", "2026-08-06T10:00:00+05:30", "2026-08-06 04:30:00+00"},
+		{"2006-01-02 15:04:05-07", "2026-08-06T10:00:00-03:30", "2026-08-06 13:30:00+00"},
+		{"2006-01-02 15:04:05-07", "2026-08-06T10:00:00-05:00", "2026-08-06 10:00:00-05"}, // this one fits
+		{"2006-01-02T15:04:05Z07", "2026-08-06T10:00:00+05:45", "2026-08-06T04:15:00Z"},
+		{"2006-01-02T15:04:05Z07:00", "2026-08-06T10:00:00+05:45", "2026-08-06T10:00:00+05:45"},
+		{"2006-01-02 15:04:05 -0700 MST", "2026-08-06T10:00:00-05:00", "2026-08-06 15:00:00 +0000 UTC"},
+		{"2006-01-02 15:04:05 MST-07:00", "2026-08-06T23:00:00-05:00", "2026-08-07 04:00:00 UTC+00:00"},
+	} {
+		tr := &Transform{Kind: "date", AFormat: "rfc3339", BFormat: tc[0]}
+		out, err := tr.apply(tc[1], AtoB)
+		if err != nil || out != tc[2] {
+			t.Errorf("%s: %s went out as %v (%v), want %s", tc[0], tc[1], out, err, tc[2])
+			continue
+		}
+		back, err := tr.apply(out, BtoA)
+		if err != nil {
+			t.Errorf("%s: %v cannot be read back: %v", tc[0], out, err)
+			continue
+		}
+		was, _ := time.Parse(time.RFC3339, tc[1])
+		if is, err := time.Parse(time.RFC3339, back.(string)); err != nil || !is.Equal(was) {
+			t.Errorf("%s: %s came back as %v", tc[0], tc[1], back)
+		}
+	}
+	// Seconds in an offset are rarer still, and the same.
+	tr := &Transform{Kind: "date", AFormat: "2006-01-02T15:04:05-07:00:00", BFormat: "rfc3339"}
+	if out, err := tr.apply("1900-01-01T00:19:32+00:19:32", AtoB); err != nil || out != "1900-01-01T00:00:00Z" {
+		t.Errorf("an offset with seconds: got %v (%v)", out, err)
+	}
+	// Without a time of day it is the sender's day that has to survive.
+	tr = &Transform{Kind: "date", AFormat: "rfc3339", BFormat: "2006-01-02 -07"}
+	if out, err := tr.apply("2026-08-06T01:00:00+05:30", AtoB); err != nil || out != "2026-08-06 +05" {
+		t.Errorf("a date alone: got %v (%v)", out, err)
+	}
+	// A bank's birth dates: read back as 1969 to 2068, which the README says.
+	tr = &Transform{Kind: "date", AFormat: "date", BFormat: "060102"}
+	if out, err := tr.apply("1950-03-02", AtoB); err != nil || out != "500302" {
+		t.Errorf("a year of two digits: got %v (%v)", out, err)
+	}
+}
+
 // EST is an hour of the day only to those who know which EST. Go reads a name
 // it does not know as UTC, or as whatever the zone of this host calls so.
 func TestAZoneNameThatSaysNothingFails(t *testing.T) {
