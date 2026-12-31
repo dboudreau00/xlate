@@ -4,6 +4,53 @@ Notable changes to xlate, newest first. Dates are release dates. The same notes 
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-31
+
+### Changed
+
+**Before you upgrade.** These can stop a start, or change what your partners see:
+
+- **A word on the command line that is not a flag stops the start**, and so does an empty `-verify-audit`. Go stops reading at such a word, so `-trust-proxy true -state ...` came up without the state file, the trail and the token it had been given. Write `-trust-proxy` or `-trust-proxy=true`. `-verify-audit ""`, which is what a script passes when its variable is not set, started a gateway.
+- **A date layout that ends in the offset of a sample value, such as `2006-01-02T15:04:05-05:00`, is refused when an account is saved.** Go reads the `05` as the seconds, so every date was garbled without a warning. Write `-07:00`. A layout with a time but no hour, or with seconds but no minute, is refused as well. An account that already has one keeps working, with a warning at the start, but it cannot be edited until the format is corrected.
+- **A time is written in UTC where the layout cannot keep its offset.** A time whose offset has minutes, such as `+05:30`, came back up to 45 minutes off through a layout with room for hours only (`-07`), and one with both an offset and a zone name (`-0700 MST`) could not be read back. It is the same instant.
+- **When a destination refuses a request and its answer breaks off or is over `-max-body`, the caller gets the destination's status and `Retry-After`**, with code `upstream_read` or `upstream_oversize`. It was a `502`. **Activity** says why the answer was withheld.
+- **A query parameter that reaches below one the target URL fixes is refused**, such as `scope[tenant][0]` for `scope[tenant]`. PHP puts it in the place of the fixed one.
+- **An answer in UTF-16, or in brotli that happens to be valid text, counts as one that cannot be read**: a warning, and a refusal under strict transforms.
+
+Also changed:
+
+- `top_ips` in an alert and in `tripwire.trip` are the addresses of the refusals that tripped the wire, and add up to `count` when there are no more than five.
+- **Reset tripwire** keeps the number of trips. Only deleting the account or a restart sets it back.
+- `GET /api/admin/logs` answers a `limit` over 5000 with 5000 rows. It gave 100.
+- `-verify-audit` looks at every field name, and takes a little longer: 3.4 seconds for 200,000 records, where it took 2.85.
+
+### Fixed
+
+- A caller that closes the connection after each request (HTTP/1.0 or `Connection: close`, such as Python's `urllib`) often got a reset connection in place of a refusal that is given before the body is read: `401`, `404`, `405`, or `429` with its `Retry-After`.
+- A list wrapped in more than one object (`result.items[].code` for `[].sku`) is unwrapped. The caller got a `502` every time, after the destination had done the work.
+- A request that took longer than the drain window of a stop was dropped without an answer or a record. Its caller gets a `502` now, and the trail an `ingest.error` with the kind `stopped`: the destination may have acted on it.
+- A state file or trail behind a relative link, in a directory that is itself a link (`current -> releases/N`), was looked for in the wrong place. 0.5.3 came up without accounts there, and its locks were on the wrong files.
+- Console: an editor that had been open for a while sent every setting as it was then, so saving a new name gave a partner back a method that had been taken away and lifted a rate limit. It now sends what was changed in it, and asks first when a save would replace a target, a map or a name that somebody else has changed since.
+- In mode `freeze` an account stayed open from the trip until the freeze was on disk. It is locked meanwhile.
+- Guesses that arrived together were all answered, more than the threshold allows.
+- An alert could name addresses that had sent nothing for days, and leave out the attacker.
+- An account that an admin had disabled was recorded as frozen by the tripwire. The alert says `account was already disabled` now.
+- A lock that had run out was shown as TRIPPED until the next request.
+- An answer with two byte order marks, or with white space before one, is translated. It crossed in the destination's field names.
+- `-verify-audit` accepted a line with a field added twice or in other letters (`"EVENT"`).
+- Refused admin tokens and rate-limited requests whose record could not be written were lost from the count.
+- `alert.failed` gave no reason for a status without a name, such as 522.
+- No warning for replacing an object that has no value anywhere in it.
+- Field discovery counts characters in a name, not bytes, and offers no path longer than a map accepts. Its starter rows can be saved when a field was `null` in one message and an object or a list in another.
+- Console: after a refused save, the Integration card offered methods that were not granted.
+- Console: **Add pair** in Field discovery put the cursor in the wrong row when there was a blank one, so the other side was typed onto another pair's field name.
+- Console: an error stays until the next click, the fields a refused save names are marked, and messages are announced to screen readers. When a proxy sends its login page with a `200`, the console says that the answer did not come from xlate.
+- Console: **Activity** shows up to 1000 of the requests held, not 200, and says when more are held. Its account filter knows accounts that were just created or deleted.
+- Console: an empty custom date format was shown as `rfc3339`. **Upstream failures** said that answers with a 5xx could not be delivered. A copied curl command broke on a token with an apostrophe. A lane lost the keyboard focus when the dashboard renewed itself.
+- `demo/stop` stopped whatever process had the number in an old pid file. The PowerShell demo did not work for a user name with a space.
+- The install commands in `deploy/xlate.service` run from the checkout, and `make check` works in a checkout with Windows line ends.
+- Documentation: a year of two digits is read back as 1969 to 2068. With drop unmapped, a name below a mapped one (`payment_id.id`) goes with it. The trail has no address of an accepted request, and `-version` and the reason `blocked` were missing.
+
 ## [0.5.3] - 2026-12-27
 
 ### Added

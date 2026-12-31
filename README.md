@@ -51,7 +51,7 @@ At startup xlate uses the first of these that is set:
 
 ```text
 $ ./xlate -listen :8080
-2026/10/25 21:25:27 xlate 0.5.3 listening on :8080
+2026/10/25 21:25:27 xlate 0.5.4 listening on :8080
 2026/10/25 21:25:27 admin ui: http://localhost:8080/admin/
 2026/10/25 21:25:27 state: xlate.state.json (0 accounts)
 2026/10/25 21:25:27 audit: xlate.audit.jsonl (verify anytime: xlate -verify-audit xlate.audit.jsonl)
@@ -522,13 +522,13 @@ Three consequences worth knowing before you deploy:
 **[DEPLOYMENT.md](DEPLOYMENT.md)** is the full guide, from an empty server to upgrades and restores. In short, with Docker:
 
 ```sh
-docker build -t xlate:0.5.3 .
+docker build -t xlate:0.5.4 .
 (umask 077; printf 'XLATE_ADMIN_TOKEN=%s\nXLATE_ALERT_SECRET=%s\n' \
   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > xlate.env)
 docker run -d --name xlate --restart unless-stopped --stop-timeout 330 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8080:8080 --env-file xlate.env \
-  -v xlate-data:/var/lib/xlate xlate:0.5.3
+  -v xlate-data:/var/lib/xlate xlate:0.5.4
 ```
 
 `xlate.env` is where you read the token you sign in with. xlate never prints a token you set. The port is on loopback only, so put TLS in front of it.

@@ -28,7 +28,7 @@ import (
 	"time"
 )
 
-const version = "0.5.3"
+const version = "0.5.4"
 
 // maxBodyCeiling is the most -max-body may be. A message is held in memory, so
 // a larger cap is a mistake, and near the top of int64 the limit on an answer
