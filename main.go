@@ -79,7 +79,7 @@ func main() {
 		tripLock      = flag.Duration("trip-lock", defaultTripLock, "lockout duration in mode=lock, and in mode=freeze if an account cannot be saved as disabled")
 		tripMode      = flag.String("trip-mode", "lock", "tripwire action: lock | freeze | alert")
 
-		trustProxy  = flag.Bool("trust-proxy", false, "trust the first X-Forwarded-For hop for client IPs (only behind a proxy that strips it)")
+		trustProxy  = flag.Bool("trust-proxy", false, "trust the first X-Forwarded-For hop for client IPs (only behind a proxy that replaces the header)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()

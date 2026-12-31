@@ -14,7 +14,7 @@ its own vocabulary back, and that neither ever holds the other's token.
 go build -o xlate . && cd livetest && XLATE_BIN=../xlate go run .
 ```
 
-On Windows: `go build -o xlate.exe . && cd livetest && XLATE_BIN=../xlate.exe go run .`
+On Windows, in Git Bash: `go build -o xlate.exe . && cd livetest && XLATE_BIN=../xlate.exe go run .`
 
 Exit code is 0 only if every assertion passes. Ports used: 18080 (xlate),
 19101 (side A), 19102 (side B). Scratch state/audit/log land in `run/`, which
@@ -41,5 +41,6 @@ is gitignored and wiped at the start of each run.
 
 ## Note
 
-This is a **nested module** (its own `go.mod`) on purpose, so `go build ./...`,
-`go vet ./...` and `make check` in the parent module ignore it entirely.
+This is a **nested module** (its own `go.mod`) on purpose, so `go build ./...` and
+`go vet ./...` in the parent module ignore it entirely. `make check` vets it and
+runs it.

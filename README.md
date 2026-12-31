@@ -25,7 +25,7 @@ New here? **[TUTORIAL.md](TUTORIAL.md)** walks you from zero to two systems talk
 ## Quickstart
 
 ```sh
-go build -o xlate .
+go build -o xlate .       # on Windows: go build -o xlate.exe .
 ./xlate -listen :8080
 # admin token is printed on start; pin it for real use:
 XLATE_ADMIN_TOKEN=... ./xlate -state /var/lib/xlate/state.json \
@@ -145,6 +145,7 @@ Every shot below is the embedded console running the demo (`./demo/demo.ps1 -Min
 | `-tls-cert` / `-tls-key` | | serve HTTPS directly (both or neither) |
 | `-audit` | `xlate.audit.jsonl` | hash-chained audit trail, a regular file (empty turns it off, which is not recommended) |
 | `-verify-audit FILE` | | verify a trail's hash chain and exit |
+| `-version` | | print the version and exit |
 | `-alert-webhook` | | absolute `http(s)` URL to POST tripwire alerts to |
 | `-alert-secret` | *(env `XLATE_ALERT_SECRET`)* | HMAC-SHA256 key for `X-Xlate-Signature` on alerts |
 | `-trip-threshold` | `5` | refused attempts tolerated per account; fires when **exceeded** (max 10000) |
@@ -428,7 +429,7 @@ Extra text after a record, a field xlate does not write, or one that is there tw
 
 Restarts extend the chain (the tail is recovered on open), so one file spans process lifetimes. A last line that a crash cut short is removed at the start. Every complete line stays, however damaged: xlate logs which one is not a record, goes on after it, and the trail does not verify any more, which is right. Security-relevant events (`tripwire.*`, `account.*`, `alert.*`, `server.*`, `admin.*`, denials) are on disk (fsynced) before the request moves on, and concurrent ones share an fsync; routine `ingest.ok` records are written without one and rely on the OS.
 
-Events: `server.start/stop/panic`, `account.create/update/delete/rotate/frozen/rejected/discover/discover_reset`, `ingest.ok/denied/blocked/error/rejected/limited`, `tripwire.trip/reset/freeze_failed`, `alert.sent/failed`, `admin.access/denied`. Ingest records carry metadata only (account, direction, method, ip, sizes, applied/warning counts, upstream status). `ingest.error` also covers an answer that arrived and could not be relayed (cut off, over `-max-body`, or not a final status), because the destination may have acted on that request, and a caller that hung up after its request had been forwarded (`kind` is `caller_gone`), and a request that a stop could not wait for any longer (`stopped`). `ingest.denied` carries `"reason": "retired_token"` when the token was the one before the last rotation. `account.create` and `account.update` list the methods each side may send and where its traffic goes (`a_target`, `b_target`, scheme and host only), and an update lists the settings it `changed`, by name. So widening a side to DELETE, pointing it at another host or replacing a token shows on the trail itself. **Bodies are never captured** (this traffic routinely carries payment identifiers and PII) and **token values never appear**; rotation logs the slot, not the secret.
+Events: `server.start/stop/panic`, `account.create/update/delete/rotate/frozen/rejected/discover/discover_reset`, `ingest.ok/denied/blocked/error/rejected/limited`, `tripwire.trip/reset/freeze_failed`, `alert.sent/failed`, `admin.access/denied`. Ingest records carry metadata only (account, direction, method, sizes, applied/warning counts, upstream status). Those of a refused request (`ingest.denied`, `ingest.blocked`, `ingest.rejected`, `ingest.limited`) have the `ip` as well; `ingest.ok` and `ingest.error` do not, so the trail does not say where an accepted request came from. `ingest.rejected` also has a `reason`: `blocked` is a GET or DELETE with a parameter that could not be put where the map wants it, the others are under [Strict transforms](#strict-transforms) and [Arrays](#arrays). `ingest.error` also covers an answer that arrived and could not be relayed (cut off, over `-max-body`, or not a final status), because the destination may have acted on that request, a caller that hung up after its request had been forwarded (`kind` is `caller_gone`), and a request that a stop could not wait for any longer (`stopped`). `ingest.denied` carries `"reason": "retired_token"` when the token was the one before the last rotation. `account.create` and `account.update` list the methods each side may send and where its traffic goes (`a_target`, `b_target`, scheme and host only), and an update lists the settings it `changed`, by name. So widening a side to DELETE, pointing it at another host or replacing a token shows on the trail itself. **Bodies are never captured** (this traffic routinely carries payment identifiers and PII) and **token values never appear**; rotation logs the slot, not the secret.
 
 `account.rejected` records a refused admin mutation: method, path, ip, a `reason` (`unknown_field` / `invalid_field` / `bad_request`) and the offending field **names**. Never values — an unknown field is very often a typo'd credential field with a live credential in it (`inbound_tokenn`), and that is exactly what must not reach a log. Names are stripped of control characters and length-bounded so a client-chosen key cannot forge a log line.
 
@@ -607,7 +608,7 @@ make build
 
 CI runs all of `make check`, `make lint` and `make vuln`, and prints the coverage.
 
-Five suites, all in `package main`:
+Six suites, all in `package main`:
 
 - **Unit** (`translate_test.go`, `feature_test.go`, `query_test.go`, `array_test.go`, `array_root_test.go`, `trail_test.go`, `tripwire_test.go`, `persist_test.go`, `lock_test.go`): the pure engine, array addressing, transforms, audit chain, tripwire and state file.
 - **Validation** (`validate_test.go`, `api_test.go`, `methods_test.go`, `forward_test.go`, `array_api_test.go`, `array_root_api_test.go`): every field rule, and the whole REST surface driven in-process through `httptest`, with destinations that break off, answer nonsense or vanish.
