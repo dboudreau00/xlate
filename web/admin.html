@@ -989,8 +989,8 @@ function renderEditor(sent) {
   $("ed-idwrap").classList.toggle("hidden", !create);
   $("ed-id").value = E.id;
   put("ed-name", E.name);
-  S.savedEnabled = !!E.enabled;
-  put("ed-enabled", S.savedEnabled);
+  S.was = structuredClone(E);   // what the server held when it was last asked
+  put("ed-enabled", !!E.enabled);
   put("ea-label", E.a.label); put("eb-label", E.b.label);
   put("ea-url", E.a.target_url); put("eb-url", E.b.target_url);
   setTok("ea-tin", E.a.inbound_token); putTok("ea-tout", E.a.outbound_token);
@@ -1109,7 +1109,7 @@ document.querySelectorAll("[data-rotate]").forEach(b => b.addEventListener("clic
       { method: "POST", body: JSON.stringify({ side, kind }) });
     toast("Token rotated and saved");
     if (S.E.id !== id) return;
-    S.E[side][kind + "_token"] = r.token;
+    S.E[side][kind + "_token"] = S.was[side][kind + "_token"] = r.token;
     setTok((side === "a" ? "ea" : "eb") + (kind === "inbound" ? "-tin" : "-tout"), r.token);
     renderIntegration();
   });
@@ -1197,45 +1197,85 @@ function numberIn(id, what, blank) {
   }
   return el.value === "" ? blank : el.valueAsNumber;
 }
+/* The account as the form has it. S.E stays what the server accepted last, because
+   the rest of the page is drawn from it and a save can be refused. */
 function collect() {
   const E = S.E;
-  if (S.createMode) E.id = $("ed-id").value.trim().toLowerCase();
-  E.name = $("ed-name").value;
-  E.enabled = $("ed-enabled").checked;
-  E.a.label = $("ea-label").value; E.b.label = $("eb-label").value;
-  E.a.target_url = $("ea-url").value.trim(); E.b.target_url = $("eb-url").value.trim();
-  E.drop_unmapped = $("ed-drop").checked;
-  E.strict_transforms = $("ed-strict").checked;
-  E.timeout_sec = numberIn("ed-timeout", "Upstream timeout", 15);
-  E.rate_limit_per_min = numberIn("ed-rate", "Rate limit", 0);
-  E.a.inbound_methods = pickedMethods("a");
-  E.b.inbound_methods = pickedMethods("b");
+  const side = (s) => ({ ...E[s],
+    label: $("e" + s + "-label").value,
+    target_url: $("e" + s + "-url").value.trim(),
+    inbound_methods: pickedMethods(s) });
+  return { ...E,
+    id: S.createMode ? $("ed-id").value.trim().toLowerCase() : E.id,
+    name: $("ed-name").value,
+    enabled: $("ed-enabled").checked,
+    a: side("a"), b: side("b"),
+    drop_unmapped: $("ed-drop").checked,
+    strict_transforms: $("ed-strict").checked,
+    timeout_sec: numberIn("ed-timeout", "Upstream timeout", 15),
+    rate_limit_per_min: numberIn("ed-rate", "Rate limit", 0) };
 }
 
 /* What Save sends. The editor can stay open for hours while a token is
-   rotated elsewhere or the tripwire freezes the account, so a credential or
-   the enabled flag goes out only if it was changed here; blank or absent
-   keeps what the server holds. Sending the loaded value back would revive a
+   rotated elsewhere, a method is taken away or the tripwire freezes the
+   account, so whatever the server keeps when it is blank or absent goes out
+   only if it was changed here. Sending the loaded value back would revive a
    retired token or a frozen account. */
 function saveDoc() {
-  const E = S.E;
+  const doc = collect(), was = S.was;
   // An emptied outbound field is an explicit clear, sent as "none".
   const outTok = id => {
     const d = $(id).dataset;
     return !S.createMode && d.real === d.saved ? "" : (d.real || "none");
   };
-  const doc = { ...E,
-    a: { ...E.a, inbound_token: "", outbound_token: outTok("ea-tout") },
-    b: { ...E.b, inbound_token: "", outbound_token: outTok("eb-tout") } };
-  if (!S.createMode && E.enabled === S.savedEnabled) delete doc.enabled;
+  doc.a.inbound_token = doc.b.inbound_token = "";
+  doc.a.outbound_token = outTok("ea-tout");
+  doc.b.outbound_token = outTok("eb-tout");
+  if (S.createMode) return doc;
+  for (const k of ["enabled", "drop_unmapped", "strict_transforms"])
+    if (doc[k] === !!was[k]) delete doc[k];
+  if (doc.rate_limit_per_min === (was.rate_limit_per_min || 0)) delete doc.rate_limit_per_min;
+  for (const s of ["a", "b"])
+    if (doc[s].inbound_methods.join() === methodsOf(was[s]).join()) delete doc[s].inbound_methods;
   return doc;
 }
 
+/* What somebody else has changed since the form was loaded and doc would put
+   back. The settings are compared, not updated_at: a rotation, a freeze and the
+   discovery window move that as well, and a save undoes none of them. */
+function lostBy(doc, was, now) {
+  const out = [];
+  const check = (what, before, there, mine, shown) => {
+    const [b, t, m] = [before, there, mine].map(v => JSON.stringify(v));
+    if (m !== undefined && b !== t && m !== t) out.push(shown === undefined ? what : `${what}: ${shown || "empty"}`);
+  };
+  check("Name", was.name, now.name, doc.name, now.name);
+  for (const s of ["a", "b"]) {
+    const side = "Side " + s.toUpperCase(), w = was[s], n = now[s], d = doc[s];
+    check(side + " label", w.label, n.label, d.label, n.label);
+    check(side + " target URL", w.target_url, n.target_url, d.target_url, n.target_url);
+    check(side + " outbound token", w.outbound_token, n.outbound_token,
+      d.outbound_token === "" ? undefined : d.outbound_token === "none" ? "" : d.outbound_token);
+    check(side + " allowed methods", methodsOf(w), methodsOf(n), d.inbound_methods, methodsOf(n).join(", "));
+  }
+  check("Field map", was.map, now.map, doc.map);
+  check("Upstream timeout", was.timeout_sec, now.timeout_sec, doc.timeout_sec, now.timeout_sec);
+  check("Rate limit", was.rate_limit_per_min || 0, now.rate_limit_per_min || 0, doc.rate_limit_per_min, String(now.rate_limit_per_min || 0));
+  return out;
+}
+
 $("btn-save").addEventListener("click", () => change(async () => {
-  collect();
-  const E = S.E, create = S.createMode, sent = formNow();
-  const saved = await api("/api/admin/accounts" + (create ? "" : "/" + encodeURIComponent(E.id)),
-    { method: create ? "POST" : "PUT", body: JSON.stringify(saveDoc()) });
+  const E = S.E, create = S.createMode, was = S.was, doc = saveDoc(), sent = formNow();
+  const body = JSON.stringify(doc);   // the map goes on being typed in
+  const url = "/api/admin/accounts" + (create ? "" : "/" + encodeURIComponent(E.id));
+  if (!create) {
+    const lost = lostBy(JSON.parse(body), was, await api(url));
+    if (lost.length && !confirm(`"${E.id}" was changed elsewhere after it was opened here. There it has now:\n\n` +
+        lost.join("\n") + "\n\nOK saves what is on this screen over that. Cancel saves nothing and keeps your work " +
+        "here, so you can look at the account in another tab first."))
+      throw new Error("Not saved. Changed elsewhere since it was opened here: " + lost.join("; "));
+  }
+  const saved = await api(url, { method: create ? "POST" : "PUT", body });
   toast(create ? "Account created" : "Saved");
   const tw = await tripwireOf(saved.id);   // enabling an account arms it again
   if (S.E !== E) return;   // another account is open by now
