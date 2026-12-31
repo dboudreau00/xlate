@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -275,6 +277,92 @@ func symlink(t *testing.T, to, at string) {
 	}
 }
 
+// Release tools keep releases/N, a link "current" to one of them, and in it
+// relative links to what all of them share. The ".." in those was taken off the
+// name "current" and not off the directory it leads to, so a start looked in a
+// place where nothing was and came up without accounts.
+func TestALinkBehindALinkedDirectory(t *testing.T) {
+	for name, c := range map[string]struct {
+		links  [][2]string // where, and what it says; the first one is given to xlate
+		shared string      // where that leads to
+	}{
+		"one link":            {[][2]string{{"releases/1/f", "../../shared/f"}}, "shared"},
+		"a chain":             {[][2]string{{"releases/1/f", "../middle/f"}, {"releases/middle/f", "../../shared/g"}, {"shared/g", "f"}}, "shared"},
+		"through a directory": {[][2]string{{"releases/1/f", "../../also/f"}}, "shared"},
+		"no such place yet":   {[][2]string{{"releases/1/f", "../../new/place/f"}}, "new/place"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(releaseLocks) // before the directory goes, or Windows keeps it
+			root := filepath.Join(t.TempDir(), "srv", "xlate")
+			for _, d := range []string{"releases/1", "releases/middle", "shared"} {
+				if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			symlink(t, filepath.FromSlash("releases/1"), filepath.Join(root, "current"))
+			symlink(t, "shared", filepath.Join(root, "also"))
+			for _, l := range c.links {
+				symlink(t, filepath.FromSlash(l[1]), filepath.Join(root, l[0]))
+			}
+			link, real := filepath.Join(root, "current", "f"), filepath.Join(root, c.shared, "f")
+
+			if err := claimFiles(link, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := claimFiles(real, ""); !errors.Is(err, errLockHeld) {
+				t.Errorf("a second instance came in by the real name: %v", err)
+			}
+			s, err := OpenStore(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Create(asInput(Account{ID: "kept"})); err != nil {
+				t.Fatal(err)
+			}
+			// The system is the judge of where the link leads.
+			byLink, err := os.ReadFile(link)
+			if err != nil {
+				t.Fatalf("not where the link leads: %v", err)
+			}
+			if byName, err := os.ReadFile(real); err != nil || !bytes.Equal(byLink, byName) {
+				t.Errorf("not in the shared directory: %v", err)
+			}
+			if again, err := OpenStore(link); err != nil || again.Count() != 1 {
+				t.Errorf("the next start does not see the account: %v", err)
+			}
+			if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("the save replaced the link: %v", err)
+			}
+		})
+	}
+}
+
+// Relative to the working directory, which is how the default is given.
+func TestALinkFromTheWorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"releases/1", "shared"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real := filepath.Join(root, "shared", "f")
+	if err := os.WriteFile(real, []byte(`{"version":1,"accounts":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlink(t, filepath.FromSlash("releases/1"), filepath.Join(root, "current"))
+	symlink(t, filepath.FromSlash("../../shared/f"), filepath.Join(root, "releases", "1", "f"))
+	want, err := os.Stat(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for wd, name := range map[string]string{".": "current/f", "current": "f", "shared": "../current/f"} {
+		t.Chdir(filepath.Join(root, wd))
+		if got, err := os.Stat(followLinks(filepath.FromSlash(name))); err != nil || !os.SameFile(got, want) {
+			t.Errorf("%s in %s: %s, %v", name, wd, followLinks(name), err)
+		}
+	}
+}
+
 // A save puts a new file in place of the old one. In place of a link to it, that
 // left the file the link leads to as it was, credentials included, and whoever
 // backs that file up went on backing up yesterday's.
@@ -307,6 +395,11 @@ func TestASaveKeepsALinkedStateFile(t *testing.T) {
 	symlink(t, "loop.json", loop)
 	if _, err := OpenStore(loop); err == nil {
 		t.Error("a link to itself was opened")
+	}
+	symlink(t, "two.json", filepath.Join(dir, "one.json"))
+	symlink(t, "one.json", filepath.Join(dir, "two.json"))
+	if _, err := OpenStore(filepath.Join(dir, "one.json")); err == nil {
+		t.Error("two links to each other were opened")
 	}
 }
 

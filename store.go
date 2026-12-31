@@ -241,20 +241,63 @@ func (st *State) check() error {
 }
 
 // followLinks returns the file that path leads to, whether it is there yet or
-// not. Only the last part of the path matters: a file is replaced inside its
+// not. A path that is no link stays as it is: a file is replaced inside its
 // directory, however that is reached.
+//
+// The directories on the way to a link count. In a relative link, ".." is the
+// directory above the one the link is really in, so each one is followed before
+// the next part of the path is looked at. That is what filepath.EvalSymlinks
+// does, but it wants the file to be there. A Windows junction is a directory like
+// any other here, as it is there.
 func followLinks(path string) string {
-	for range 40 { // as many as Linux follows
-		to, err := os.Readlink(path)
-		if err != nil {
-			break // not a link
-		}
-		if !filepath.IsAbs(to) {
-			to = filepath.Join(filepath.Dir(path), to)
-		}
-		path = to
+	if !isLink(path) {
+		return path
 	}
-	return path
+	name := path
+	if runtime.GOOS == "windows" {
+		// The working directory may itself be reached through a link.
+		if abs, err := filepath.Abs(path); err == nil {
+			name = abs
+		}
+	}
+	// at has no links in it, so ".." can be taken off it by text.
+	at, todo := splitRoot(name)
+	for links := 0; len(todo) > 0; {
+		next := filepath.Join(at, todo[0])
+		todo = todo[1:]
+		if !isLink(next) {
+			at = next
+			continue
+		}
+		to, err := os.Readlink(next)
+		if links++; err != nil || links > 40 { // as many as Linux follows
+			return path // a loop, and opening it says so
+		}
+		root, parts := splitRoot(to)
+		if root != "" {
+			if filepath.VolumeName(root) == "" {
+				root = filepath.VolumeName(at) + root // on the same drive
+			}
+			at = root
+		}
+		todo = append(parts, todo...)
+	}
+	return at
+}
+
+func isLink(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode()&os.ModeSymlink != 0
+}
+
+// splitRoot takes a path apart: its root, which is empty for a relative path,
+// and the names after it.
+func splitRoot(path string) (root string, parts []string) {
+	rest := path[len(filepath.VolumeName(path)):]
+	if rest != "" && os.IsPathSeparator(rest[0]) {
+		root = path[:len(path)-len(rest)+1]
+	}
+	return root, strings.FieldsFunc(rest, func(c rune) bool { return c == '/' || c == filepath.Separator })
 }
 
 // ownerOnly takes away the access that group and others have to a file xlate
