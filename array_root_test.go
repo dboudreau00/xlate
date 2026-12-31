@@ -320,6 +320,47 @@ func TestTranslateTopLevelArrayRefusals(t *testing.T) {
 	})
 }
 
+// An array that moves to the top level takes the objects around it along if the
+// move emptied them. {"result":{}} was left behind and counted as a field that
+// would be lost, so a list wrapped two levels deep could be sent and never came
+// back. What the sender wrote, empty or not, and what other rows left is still in
+// the way.
+func TestAListWrappedInSeveralObjectsUnwraps(t *testing.T) {
+	deep := []FieldPair{arrPair("[].sku", "result.page.items[].code")}
+	for payload, stray := range map[string]string{
+		`{"result":{"page":{"items":[{"code":"s"}]}}}`:               "",
+		`{"result":{"page":{"items":[{"code":"s"}],"meta":{}}}}`:     "result",
+		`{"result":{"page":{"items":[{"code":"s"}]},"meta":{}}}`:     "result",
+		`{"result":{"page":{"items":[{"code":"s"}]}},"meta":{}}`:     "meta",
+		`{"result":{"page":{"items":[{"code":"s"}]},"total":1}}`:     "result",
+		`{"result":{"page":{"items":[{"code":"s"}]}},"errors":null}`: "errors",
+	} {
+		res := Translate(mustObj(t, payload), deep, BtoA, TranslateOptions{})
+		if got := strings.Join(arrNames(res.Refused), " "); got != stray {
+			t.Errorf("%s: refused %q, want %q", payload, got, stray)
+		}
+		if stray == "" && rootJSON(t, res) != `[{"sku":"s"}]` {
+			t.Errorf("%s: %s", payload, rootJSON(t, res))
+		}
+	}
+	for payload, want := range map[string]string{`{"result":{"page":{"items":[]}}}`: `[]`, `{"result":{"page":{"items":null}}}`: `null`} {
+		if res := Translate(mustObj(t, payload), deep, BtoA, TranslateOptions{}); len(res.Refused) > 0 || rootJSON(t, res) != want {
+			t.Errorf("%s: %s, refused %v", payload, rootJSON(t, res), res.Refused)
+		}
+	}
+	// Another row emptied an object of its own. That is not this move's doing.
+	rows := append([]FieldPair{{A: "note", B: "result.info.note"}}, deep...)
+	res := Translate(mustObj(t, `{"result":{"page":{"items":[{"code":"s"}]},"info":{"note":"n"}}}`), rows, BtoA, TranslateOptions{})
+	if got := arrNames(res.Refused); !reflect.DeepEqual(got, []string{"result", "result.info.note"}) {
+		t.Errorf("refused %v", got)
+	}
+	// An array that goes anywhere else leaves its emptied parents, as every move does.
+	res = Translate(mustObj(t, `{"result":{"items":[{"code":"s"}]}}`), []FieldPair{arrPair("lines[].sku", "result.items[].code")}, BtoA, TranslateOptions{})
+	if got := canon(t, res.Out); got != `{"lines":[{"sku":"s"}],"result":{}}` {
+		t.Errorf("got %s", got)
+	}
+}
+
 // The fields refused beside an unwrapped array are listed in one order, however
 // the map happened to iterate, so an answer does not change from run to run.
 func TestStrayFieldsAreNamedInOrder(t *testing.T) {

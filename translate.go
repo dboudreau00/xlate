@@ -275,7 +275,7 @@ func jsonType(v any) string {
 // Semantics:
 //   - missing source: no-op for that pair
 //   - destination already exists: overwritten, recorded as a warning unless it
-//     was an empty object
+//     was an object without a value in it
 //   - destination path crosses a non-object value: the value stays at its
 //     source path as it came, warning. Only when a mapped value has taken that
 //     place is it lost, with a warning that says so
@@ -296,7 +296,8 @@ func jsonType(v any) string {
 //     that is itself an array. The caller wraps such a body as {rootKey: [...]}
 //     and, when Out holds rootKey, sends the array alone. An object whose array
 //     moves to the top level can only go out bare if the array was its only
-//     field; Refused names any others, which would otherwise be lost.
+//     field; Refused names any others, which would otherwise be lost. The
+//     objects around it that the move has emptied go with it.
 func Translate(payload map[string]any, pairs []FieldPair, dir Direction, opt TranslateOptions) TranslateResult {
 	res := translate(payload, pairs, dir, opt, true)
 	res.refuseStrays()
@@ -366,7 +367,10 @@ func translate(payload map[string]any, pairs []FieldPair, dir Direction, opt Tra
 	for _, ah := range arrays {
 		if ah.found {
 			delPath(payload, ah.src)
-			bare = bare || ah.dst == rootKey
+			if ah.dst == rootKey {
+				bare = true
+				delEmptied(payload, ah.src)
+			}
 		}
 	}
 
@@ -559,18 +563,46 @@ func delPath(m map[string]any, path string) {
 	}
 }
 
+// delEmptied removes the objects around path that hold nothing now that the
+// value at path is gone. It is for an array that moves to the top level, which
+// has no room for the {} that every other move leaves behind.
+func delEmptied(m map[string]any, path string) {
+	for i := strings.LastIndexByte(path, '.'); i > 0; i = strings.LastIndexByte(path, '.') {
+		path = path[:i]
+		if v, _ := getPath(m, path); !hollow(v, false) {
+			return
+		}
+		delPath(m, path)
+	}
+}
+
+// hollow reports whether v is an object that holds nothing or, if deep is set,
+// nothing but other such objects.
+func hollow(v any, deep bool) bool {
+	obj, isMap := v.(map[string]any)
+	if !isMap {
+		return false
+	}
+	for _, c := range obj {
+		if !deep || !hollow(c, true) {
+			return false
+		}
+	}
+	return true
+}
+
 // setPath assigns val at a dot-path, creating intermediate objects.
 // Returns ok=false when an intermediate segment exists but is not an
 // object. A non-empty warn is returned both for that case and for a
-// successful overwrite of an existing destination. An empty object is not
-// worth one: moving the last field out of an object leaves it behind.
+// successful overwrite of an existing destination. An object with no value
+// anywhere in it is not worth one: moving the last field out leaves it behind.
 func setPath(m map[string]any, path string, val any) (ok bool, warn string) {
 	parts := strings.Split(path, ".")
 	cur := m
 	for i, p := range parts {
 		if i == len(parts)-1 {
 			if was, exists := cur[p]; exists {
-				if obj, isMap := was.(map[string]any); !isMap || len(obj) > 0 {
+				if !hollow(was, true) {
 					warn = "overwrote existing field " + strconv.Quote(path)
 				}
 			}
