@@ -16,7 +16,7 @@ import (
 // and re-scanned the whole slice on every call, so the cost of a flood
 // grew quadratically with the flood — while holding a mutex shared by
 // every account. Retention is now capped at the only samples that can
-// change the verdict.
+// change the verdict, and the addresses are theirs.
 func TestTripwireRetentionIsBounded(t *testing.T) {
 	const threshold = 5
 	tw := NewTripwire(threshold, 5*time.Minute, 15*time.Minute, "alert")
@@ -25,11 +25,8 @@ func TestTripwireRetentionIsBounded(t *testing.T) {
 		tw.RecordDenied("victim", fmt.Sprintf("2001:db8::%x", i))
 	}
 	st := tw.m["victim"]
-	if got, want := len(st.times), threshold+1; got > want {
-		t.Errorf("timestamps retained: got %d, want at most %d", got, want)
-	}
-	if len(st.ips) > maxTrackedIPs {
-		t.Errorf("tracked IPs: got %d, want at most %d", len(st.ips), maxTrackedIPs)
+	if got, want := len(st.refused), threshold+1; got > want {
+		t.Errorf("refusals retained: got %d, want at most %d", got, want)
 	}
 }
 
@@ -68,7 +65,7 @@ func TestTripwireRecordDeniedCostDoesNotGrowWithFloodSize(t *testing.T) {
 			"tens of nanoseconds, so this is the quadratic scan returning", perOp, n)
 	}
 	// And the retention bound is what makes that possible.
-	if got := len(tw.m["victim"].times); got > 6 {
+	if got := len(tw.m["victim"].refused); got > 6 {
 		t.Errorf("window retained %d samples, want at most 6", got)
 	}
 }

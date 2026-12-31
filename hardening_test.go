@@ -686,7 +686,7 @@ func TestSetEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetEnabled("nope", false); !errors.Is(err, errAccountNotFound) {
+	if _, err := store.SetEnabled("nope", false); !errors.Is(err, errAccountNotFound) {
 		t.Errorf("unknown account: want errAccountNotFound, got %v", err)
 	}
 	created, err := store.Create(&accountInput{Account: Account{ID: "acc"}})
@@ -694,8 +694,8 @@ func TestSetEnabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := created.UpdatedAt
-	if err := store.SetEnabled("acc", false); err != nil {
-		t.Fatal(err)
+	if changed, err := store.SetEnabled("acc", false); err != nil || !changed {
+		t.Fatal(changed, err)
 	}
 	got, _ := store.Get("acc")
 	if got.Enabled || !got.UpdatedAt.After(before) {
@@ -703,8 +703,8 @@ func TestSetEnabled(t *testing.T) {
 	}
 	// Setting the value it already has writes nothing.
 	stamp := got.UpdatedAt
-	if err := store.SetEnabled("acc", false); err != nil {
-		t.Fatal(err)
+	if changed, err := store.SetEnabled("acc", false); err != nil || changed {
+		t.Fatal(changed, err)
 	}
 	if again, _ := store.Get("acc"); !again.UpdatedAt.Equal(stamp) {
 		t.Error("a no-op SetEnabled should not touch UpdatedAt")

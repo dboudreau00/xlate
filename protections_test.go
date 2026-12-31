@@ -182,7 +182,7 @@ func TestStateFileIsReplacedNotRewritten(t *testing.T) {
 		t.Skipf("no hard links here: %v", err)
 	}
 	before, _ := os.ReadFile(was)
-	if err := s.SetEnabled("x", true); err != nil {
+	if _, err := s.SetEnabled("x", true); err != nil {
 		t.Fatal(err)
 	}
 	after, err := os.ReadFile(was)
@@ -203,7 +203,7 @@ func TestPersistFailureRollsBackSetEnabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	blockWrites(t, s)
-	if err := s.SetEnabled("x", false); err == nil {
+	if _, err := s.SetEnabled("x", false); err == nil {
 		t.Fatal("SetEnabled should have failed")
 	}
 	if a, _ := s.Get("x"); !a.Enabled {

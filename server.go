@@ -362,7 +362,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// endpoint answers 429 to every caller, valid credentials included.
 	// That is the point of a lockout — during an active credential-
 	// guessing burst the safe state is closed.
-	if locked, rem := s.trip.Gate(id); locked {
+	shut := func() bool {
+		locked, rem := s.trip.Gate(id)
+		if !locked {
+			return false
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(int(rem.Seconds())+1))
 		entry.Status = http.StatusTooManyRequests
 		entry.Err = "tripwire locked"
@@ -370,18 +374,20 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			"account": id, "dir": dirStr, "method": method, "ip": ip, "unlock_in_sec": int(rem.Seconds()) + 1,
 		})
 		jsonErrorCode(w, http.StatusTooManyRequests, "account_locked", "account temporarily locked")
+		return true
+	}
+	if shut() {
 		return
 	}
 
-	if from.InboundToken == "" || !tokenEqual(bearerFrom(r), from.InboundToken) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="xlate"`)
-		fail(http.StatusUnauthorized, "auth_invalid", "invalid token")
-		detail := map[string]any{"account": id, "dir": dirStr, "method": method, "ip": ip}
+	valid := from.InboundToken != "" && tokenEqual(bearerFrom(r), from.InboundToken)
+	detail := map[string]any{"account": id, "dir": dirStr, "method": method, "ip": ip}
+	var trip *TripInfo
+	if !valid {
 		side := "a"
 		if dir == BtoA {
 			side = "b"
 		}
-		var trip *TripInfo
 		if s.store.Retired(id, side, bearerFrom(r)) {
 			// The token from before the last rotation. A partner that has not
 			// changed over yet is not guessing, and counting it would lock the
@@ -393,6 +399,16 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			s.trip.Reset(id)
 			trip = nil
 		}
+	}
+	// Asked again, because the account may have been locked since the first time.
+	// Of many guesses that arrive together all are past the gate at once, and the
+	// answers would say which of them was right. The one that trips gets its 401.
+	if trip == nil && shut() {
+		return
+	}
+	if !valid {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="xlate"`)
+		fail(http.StatusUnauthorized, "auth_invalid", "invalid token")
 		// Counted first, written second. The write waits for the disk, and every
 		// guess that arrived in the meantime used to get past the gate.
 		s.auditEmit("account:"+id, "ingest.denied", detail)
@@ -864,7 +880,7 @@ func (s *Server) onTrip(info *TripInfo) {
 	if action == "freeze" {
 		// Only the flag is written. The request's copy of the account
 		// predates its own fsyncs and any admin rotate or edit since.
-		if err := s.store.SetEnabled(info.Account, false); err != nil {
+		if changed, err := s.store.SetEnabled(info.Account, false); err != nil {
 			// The account has to be closed all the same, and whoever gets the
 			// alert must not be told that it is frozen.
 			s.trip.Lock(info.Account)
@@ -872,7 +888,13 @@ func (s *Server) onTrip(info *TripInfo) {
 			log.Printf("tripwire freeze failed for %s, locked instead: %v", info.Account, err)
 			s.auditEmit("system", "tripwire.freeze_failed", map[string]any{"account": info.Account, "err": err.Error()})
 		} else {
-			s.auditEmit("system", "account.frozen", map[string]any{"account": info.Account, "by": "tripwire"})
+			s.trip.Frozen(info.Account, info.Trips)
+			if changed {
+				s.auditEmit("system", "account.frozen", map[string]any{"account": info.Account, "by": "tripwire"})
+			} else {
+				// An admin had closed it, or an earlier trip.
+				taken = "account was already disabled"
+			}
 		}
 	}
 	s.alerter.Send(map[string]any{

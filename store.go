@@ -639,16 +639,17 @@ func (s *Store) Rotate(id, side, kind string) (string, error) {
 // because the account it holds
 // was loaded when the request began: writing that copy back would undo any
 // rotation or edit an admin made since, and restore a token that was just
-// retired.
-func (s *Store) SetEnabled(id string, enabled bool) error {
+// retired. It reports whether that changed anything: an account an admin has
+// disabled was not frozen by the tripwire.
+func (s *Store) SetEnabled(id string, enabled bool) (changed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, cur := s.findLocked(id)
 	if cur == nil {
-		return fmt.Errorf("%w: %q", errAccountNotFound, id)
+		return false, fmt.Errorf("%w: %q", errAccountNotFound, id)
 	}
 	if cur.Enabled == enabled {
-		return nil
+		return false, nil
 	}
 	before := cur.clone()
 	cur.Enabled, cur.Frozen = enabled, !enabled
@@ -656,9 +657,9 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 	// In place, like Rotate: the slice snapshot would not undo it.
 	if err := s.persistLocked(); err != nil {
 		*cur = *before
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 // SetDiscoverUntil persists only the discovery window; nil closes it. Like

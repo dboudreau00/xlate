@@ -358,8 +358,8 @@ func age(tw *Tripwire, account string, d time.Duration) {
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
 	st := tw.m[account]
-	for i := range st.times {
-		st.times[i] = st.times[i].Add(-d)
+	for i := range st.refused {
+		st.refused[i].at = st.refused[i].at.Add(-d)
 	}
 	if !st.lockedUntil.IsZero() {
 		st.lockedUntil = st.lockedUntil.Add(-d)
