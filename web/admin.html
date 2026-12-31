@@ -770,7 +770,10 @@ async function api(path, opts = {}) {
   try { text = await r.text(); body = JSON.parse(text); } catch (_) {}
   if (!r.ok) throw Object.assign(new Error((body && body.error) || ("HTTP " + r.status)),
     { fields: (body && body.fields) || [] });
-  return opts.text ? text : body;
+  if (opts.text) return text;
+  // The login page of a proxy comes with a 200 as well.
+  if (body === null) throw new Error("The answer did not come from xlate");
+  return body;
 }
 
 /* An answer can arrive when something else has been asked for since. fresh(what)
@@ -1000,8 +1003,12 @@ const formNow = () => ({ map: S.E.map, ...Object.fromEntries(FORM.map(id => [id,
    changed since, or that has the cursor in it, is being typed in and stays. */
 function renderEditor(sent) {
   const E = S.E, create = S.createMode;
-  const typing = (id) => !!sent && (sent[id] !== held(id) || $(id).contains(document.activeElement));
+  const typed = (id) => !!sent && sent[id] !== held(id);
+  const typing = (id) => typed(id) || !!sent && $(id).contains(document.activeElement);
   const put = (id, v) => { if (!typing(id)) $(id)[$(id).type === "checkbox" ? "checked" : "value"] = v; };
+  // What a save leaves out can have been changed elsewhere. The cursor alone does
+  // not keep it, or the next save would take the old value for one set here.
+  const kept = (id, v) => { if (!typed(id)) $(id)[$(id).type === "checkbox" ? "checked" : "value"] = v; };
   // A token somebody is typing keeps its text, but what it is compared with at
   // the next save is what the server holds now.
   const putTok = (id, v) => {
@@ -1017,17 +1024,19 @@ function renderEditor(sent) {
   $("ed-id").value = E.id;
   put("ed-name", E.name);
   S.was = structuredClone(E);   // what the server held when it was last asked
-  put("ed-enabled", !!E.enabled);
+  kept("ed-enabled", !!E.enabled);
   put("ea-label", E.a.label); put("eb-label", E.b.label);
   put("ea-url", E.a.target_url); put("eb-url", E.b.target_url);
   setTok("ea-tin", E.a.inbound_token); putTok("ea-tout", E.a.outbound_token);
   setTok("eb-tin", E.b.inbound_token); putTok("eb-tout", E.b.outbound_token);
-  if (!typing("ea-methods")) renderMethods("a");
-  if (!typing("eb-methods")) renderMethods("b");
-  put("ed-drop", !!E.drop_unmapped);
-  put("ed-strict", !!E.strict_transforms);
+  for (const s of ["a", "b"]) {
+    const id = "e" + s + "-methods";
+    if (!typed(id) && !(typing(id) && pickedMethods(s).join() === methodsOf(E[s]).join())) renderMethods(s);
+  }
+  kept("ed-drop", !!E.drop_unmapped);
+  kept("ed-strict", !!E.strict_transforms);
   put("ed-timeout", E.timeout_sec || 15);
-  put("ed-rate", E.rate_limit_per_min || 0);
+  kept("ed-rate", E.rate_limit_per_min || 0);
   $("btn-delete").classList.toggle("hidden", create);
   $("ed-tools").classList.toggle("hidden", create);
   document.querySelectorAll("[data-rotate]").forEach(b => b.disabled = create);
