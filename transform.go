@@ -83,6 +83,21 @@ func hasClock(layout string) bool {
 	return strings.ContainsAny(layout, "345")
 }
 
+// offsetFits reports whether layout, which has an offset, can hold the one of tm.
+// Whole hours fit in every form.
+func offsetFits(tm time.Time, layout string) bool {
+	_, want := tm.Zone()
+	if want%3600 == 0 {
+		return true
+	}
+	back, err := time.ParseInLocation(layout, tm.Format(layout), time.UTC)
+	if err != nil {
+		return false
+	}
+	_, got := back.Zone()
+	return got == want
+}
+
 func parseDate(v any, format string) (time.Time, error) {
 	switch format {
 	case epochSec, epochMS:
@@ -120,7 +135,11 @@ func renderDate(tm time.Time, format string) (any, error) {
 	// UTC: parseDate does it too, so what goes out this way comes back as the
 	// same instant. UTC is also the one zone whose name parseDate believes. A
 	// date alone is a calendar day, and stays the sender's.
-	if !epoch && !hasOffset(layout) && (hasClock(layout) || strings.Contains(layout, "MST")) {
+	//
+	// A time read with an offset has no zone name, and Go would write the offset
+	// in its place, which nothing reads back. And an offset the layout has no room
+	// for (+05:30 as -07) would arrive as another one. UTC fits everywhere.
+	if !epoch && (strings.Contains(layout, "MST") || hasClock(layout) && (!hasOffset(layout) || !offsetFits(tm, layout))) {
 		tm = tm.UTC()
 	}
 	// Milliseconds sent as seconds land in the year 56000. No layout can write

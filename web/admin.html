@@ -329,6 +329,7 @@
   .maprow .fx{background:none;border:none;color:var(--faint);cursor:pointer;font:700 10px/1 var(--mono);letter-spacing:.06em;padding:6px 2px}
   .maprow .fx:hover{color:inherit}
   .maprow .fx.on{color:var(--sideA)}
+  #map-rows [aria-invalid]{box-shadow:inset 0 0 0 1px var(--err)}
   .pairwrap{border-bottom:1px solid var(--line)}
   .pairwrap:last-child{border-bottom:none}
   .pairwrap .maprow{border-bottom:none}
@@ -364,7 +365,9 @@
     border:1px solid var(--line);border-radius:8px;padding:12px 16px;font-size:13px;z-index:60;
     box-shadow:0 4px 12px rgba(0,0,0,.08);opacity:0;pointer-events:none;transition:opacity .18s}
   .toast.show{opacity:1}
-  .toast.err{border-color:rgb(var(--err-rgb) / .4);color:var(--err)}
+  .toast.err{border-color:rgb(var(--err-rgb) / .4);color:var(--err);max-width:min(520px,calc(100vw - 48px));
+    max-height:50vh;overflow:auto;overflow-wrap:anywhere}
+  .toast.err.show{pointer-events:auto}
   .hidden{display:none !important}
 
   .pagehead{display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}
@@ -670,7 +673,7 @@
       <label class="toggle"><input type="checkbox" id="log-auto"><span class="track"></span>Auto-refresh</label>
       <button class="btn small" id="btn-logs">Refresh</button>
     </div>
-    <p class="hint" style="margin:-6px 0 12px">Metadata only: payload bodies are never recorded. Newest first, last <span id="log-cap"></span> requests held in memory.</p>
+    <p class="hint" style="margin:-6px 0 12px">Metadata only: payload bodies are never recorded. Newest first, last <span id="log-cap"></span> requests held in memory<span id="log-cut"></span>.</p>
     <div class="card" style="padding:0">
       <div class="tablewrap"><table>
         <thead><tr>
@@ -684,7 +687,7 @@
   </section>
 </main>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
 "use strict";
@@ -719,13 +722,33 @@ const MARK_HUB = `<svg viewBox="0 0 28 16" aria-hidden="true"><circle cx="3.5" c
   `<path d="M17.5 8h4" class="mk-bl" stroke-width="1.6"/><circle cx="24.5" cy="8" r="3" class="mk-b"/></svg>`;
 
 let toastTimer = null;
-function toast(msg, isErr) {
+/* Good news leaves by itself. An error can be long and has to be acted on, so it
+   stays until the next click or view, or, with from, until what failed works. */
+function toast(msg, isErr, from) {
   const t = $("toast");
+  t.dataset.from = from || "";
+  // A poll that fails again has nothing new to say to a screen reader.
+  if (isErr && t.className === "toast show err" && t.textContent === msg) return;
   t.textContent = msg;
   t.className = "toast show" + (isErr ? " err" : "");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.className = "toast", 2600);
+  if (!isErr) toastTimer = setTimeout(hideToast, 2600);
 }
+function hideToast() {
+  const t = $("toast");
+  t.classList.remove("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.textContent = ""; }, 200);   // when it has faded
+}
+function dropError(from) {
+  const t = $("toast");
+  if (t.className === "toast show err" && (!from || t.dataset.from === from)) hideToast();
+}
+// Before the click does its work, which may be to report the next error.
+document.addEventListener("click", e => {
+  if ($("toast").contains(e.target) && String(getSelection())) return;   // being copied
+  dropError();
+}, true);
 
 const UNREACHABLE = "The server cannot be reached";
 /* Resolves to the decoded answer, or to its text with { text: true }. */
@@ -745,8 +768,12 @@ async function api(path, opts = {}) {
   if (r.status === 204) return null;
   let text = "", body = null;
   try { text = await r.text(); body = JSON.parse(text); } catch (_) {}
-  if (!r.ok) throw new Error((body && body.error) || ("HTTP " + r.status));
-  return opts.text ? text : body;
+  if (!r.ok) throw Object.assign(new Error((body && body.error) || ("HTTP " + r.status)),
+    { fields: (body && body.fields) || [] });
+  if (opts.text) return text;
+  // The login page of a proxy comes with a 200 as well.
+  if (body === null) throw new Error("The answer did not come from xlate");
+  return body;
 }
 
 /* An answer can arrive when something else has been asked for since. fresh(what)
@@ -819,6 +846,7 @@ $("theme").addEventListener("click", () =>
 /* ---------- tabs ---------- */
 function showView(name) {
   fresh("view");
+  dropError();
   ["dashboard", "accounts", "editor", "activity"].forEach(v =>
     $("view-" + v).classList.toggle("hidden", v !== name));
   document.querySelectorAll(".tab").forEach(b =>
@@ -828,11 +856,12 @@ function showView(name) {
   if (name === "dashboard") startDashPoll();
   else { stopDashPoll(); setHover(null); }
 }
-document.querySelectorAll("[data-tab]").forEach(b => b.addEventListener("click", () => {
+document.querySelectorAll("[data-tab]").forEach(b => b.addEventListener("click", async () => {
   showView(b.dataset.tab);
   if (b.dataset.tab === "dashboard") loadDash();
   if (b.dataset.tab === "accounts") loadAccounts();
-  if (b.dataset.tab === "activity") loadLogs();
+  // The filter lists the accounts there are now, and says which rows to ask for.
+  if (b.dataset.tab === "activity") { await loadAccounts(); loadLogs(); }
 }));
 
 /* The underline under the active tab slides between tabs rather than
@@ -870,7 +899,8 @@ setInterval(health, 10000);
 /* ---------- accounts list ---------- */
 async function loadAccounts() {
   try { S.accounts = await api("/api/admin/accounts") || []; }
-  catch (e) { toast(e.message, true); return; }
+  catch (e) { toast(e.message, true, "accounts"); return; }
+  dropError("accounts");
   let tw = {};
   try { tw = await api("/api/admin/tripwire") || {}; } catch (_) {}
   const tb = $("accounts-body");
@@ -897,9 +927,9 @@ async function loadAccounts() {
     tr.addEventListener("keydown", e => { if (e.key === "Enter") openEditor(a.id); });
     tb.appendChild(tr);
   }
-  // keep the activity filter in sync
+  // Keep the activity filter in sync. An account that is gone leaves it at all.
   const sel = $("log-account");
-  const cur = sel.value;
+  const cur = S.accounts.some(a => a.id === sel.value) ? sel.value : "";
   sel.innerHTML = '<option value="">All accounts</option>' +
     S.accounts.map(a => `<option value="${esc(a.id)}">${esc(a.id)}</option>`).join("");
   sel.value = cur;
@@ -973,8 +1003,12 @@ const formNow = () => ({ map: S.E.map, ...Object.fromEntries(FORM.map(id => [id,
    changed since, or that has the cursor in it, is being typed in and stays. */
 function renderEditor(sent) {
   const E = S.E, create = S.createMode;
-  const typing = (id) => !!sent && (sent[id] !== held(id) || $(id).contains(document.activeElement));
+  const typed = (id) => !!sent && sent[id] !== held(id);
+  const typing = (id) => typed(id) || !!sent && $(id).contains(document.activeElement);
   const put = (id, v) => { if (!typing(id)) $(id)[$(id).type === "checkbox" ? "checked" : "value"] = v; };
+  // What a save leaves out can have been changed elsewhere. The cursor alone does
+  // not keep it, or the next save would take the old value for one set here.
+  const kept = (id, v) => { if (!typed(id)) $(id)[$(id).type === "checkbox" ? "checked" : "value"] = v; };
   // A token somebody is typing keeps its text, but what it is compared with at
   // the next save is what the server holds now.
   const putTok = (id, v) => {
@@ -989,18 +1023,20 @@ function renderEditor(sent) {
   $("ed-idwrap").classList.toggle("hidden", !create);
   $("ed-id").value = E.id;
   put("ed-name", E.name);
-  S.savedEnabled = !!E.enabled;
-  put("ed-enabled", S.savedEnabled);
+  S.was = structuredClone(E);   // what the server held when it was last asked
+  kept("ed-enabled", !!E.enabled);
   put("ea-label", E.a.label); put("eb-label", E.b.label);
   put("ea-url", E.a.target_url); put("eb-url", E.b.target_url);
   setTok("ea-tin", E.a.inbound_token); putTok("ea-tout", E.a.outbound_token);
   setTok("eb-tin", E.b.inbound_token); putTok("eb-tout", E.b.outbound_token);
-  if (!typing("ea-methods")) renderMethods("a");
-  if (!typing("eb-methods")) renderMethods("b");
-  put("ed-drop", !!E.drop_unmapped);
-  put("ed-strict", !!E.strict_transforms);
+  for (const s of ["a", "b"]) {
+    const id = "e" + s + "-methods";
+    if (!typed(id) && !(typing(id) && pickedMethods(s).join() === methodsOf(E[s]).join())) renderMethods(s);
+  }
+  kept("ed-drop", !!E.drop_unmapped);
+  kept("ed-strict", !!E.strict_transforms);
   put("ed-timeout", E.timeout_sec || 15);
-  put("ed-rate", E.rate_limit_per_min || 0);
+  kept("ed-rate", E.rate_limit_per_min || 0);
   $("btn-delete").classList.toggle("hidden", create);
   $("ed-tools").classList.toggle("hidden", create);
   document.querySelectorAll("[data-rotate]").forEach(b => b.disabled = create);
@@ -1109,7 +1145,7 @@ document.querySelectorAll("[data-rotate]").forEach(b => b.addEventListener("clic
       { method: "POST", body: JSON.stringify({ side, kind }) });
     toast("Token rotated and saved");
     if (S.E.id !== id) return;
-    S.E[side][kind + "_token"] = r.token;
+    S.E[side][kind + "_token"] = S.was[side][kind + "_token"] = r.token;
     setTok((side === "a" ? "ea" : "eb") + (kind === "inbound" ? "-tin" : "-tout"), r.token);
     renderIntegration();
   });
@@ -1118,7 +1154,7 @@ document.querySelectorAll("[data-rotate]").forEach(b => b.addEventListener("clic
 /* mapping grid */
 const DATE_FMTS = ["rfc3339", "rfc3339nano", "date", "datetime", "rfc1123", "unix", "unix_ms"];
 function fmtCtl(i, side, val) {
-  const custom = val !== undefined && val !== "" && !DATE_FMTS.includes(val);
+  const custom = !DATE_FMTS.includes(val);   // an empty one is still to be typed
   return `<select data-i="${i}" data-tside="${side}">` +
     DATE_FMTS.map(f => `<option value="${f}"${f === val ? " selected" : ""}>${f}</option>`).join("") +
     `<option value="__custom"${custom ? " selected" : ""}>custom…</option></select>` +
@@ -1179,6 +1215,22 @@ function renderMapRows() {
     wrap.appendChild(box);
   });
 }
+/* Marks the inputs a refused save named. rows are the rows as they were sent:
+   some may have been added or removed since. */
+function markRows(fields, rows) {
+  for (const f of fields) {
+    const m = /^map\[(\d+)\]\.(?:(a|b)$|transform\.(a|b)_format)/.exec(f.field);
+    const box = m && $("map-rows").children[S.E.map.indexOf(rows[m[1]])];
+    const el = box && box.querySelector(m[2] ? ".i" + m[2] : `.trow [data-tside="${m[3]}"].tcust:not(.hidden)`)
+      || box && m[3] && box.querySelector(`.trow select[data-tside="${m[3]}"]`);
+    if (!el) continue;
+    el.setAttribute("aria-invalid", "true");
+    el.title = f.message;
+  }
+}
+function unmark(el) { el.removeAttribute("aria-invalid"); el.removeAttribute("title"); }
+$("map-rows").addEventListener("input", e => { if (e.target.ariaInvalid) unmark(e.target); });
+
 $("btn-addpair").addEventListener("click", () => {
   S.E.map.push({ a: "", b: "" });
   renderMapRows();
@@ -1197,45 +1249,90 @@ function numberIn(id, what, blank) {
   }
   return el.value === "" ? blank : el.valueAsNumber;
 }
+/* The account as the form has it. S.E stays what the server accepted last, because
+   the rest of the page is drawn from it and a save can be refused. */
 function collect() {
   const E = S.E;
-  if (S.createMode) E.id = $("ed-id").value.trim().toLowerCase();
-  E.name = $("ed-name").value;
-  E.enabled = $("ed-enabled").checked;
-  E.a.label = $("ea-label").value; E.b.label = $("eb-label").value;
-  E.a.target_url = $("ea-url").value.trim(); E.b.target_url = $("eb-url").value.trim();
-  E.drop_unmapped = $("ed-drop").checked;
-  E.strict_transforms = $("ed-strict").checked;
-  E.timeout_sec = numberIn("ed-timeout", "Upstream timeout", 15);
-  E.rate_limit_per_min = numberIn("ed-rate", "Rate limit", 0);
-  E.a.inbound_methods = pickedMethods("a");
-  E.b.inbound_methods = pickedMethods("b");
+  const side = (s) => ({ ...E[s],
+    label: $("e" + s + "-label").value,
+    target_url: $("e" + s + "-url").value.trim(),
+    inbound_methods: pickedMethods(s) });
+  return { ...E,
+    id: S.createMode ? $("ed-id").value.trim().toLowerCase() : E.id,
+    name: $("ed-name").value,
+    enabled: $("ed-enabled").checked,
+    a: side("a"), b: side("b"),
+    drop_unmapped: $("ed-drop").checked,
+    strict_transforms: $("ed-strict").checked,
+    timeout_sec: numberIn("ed-timeout", "Upstream timeout", 15),
+    rate_limit_per_min: numberIn("ed-rate", "Rate limit", 0) };
 }
 
 /* What Save sends. The editor can stay open for hours while a token is
-   rotated elsewhere or the tripwire freezes the account, so a credential or
-   the enabled flag goes out only if it was changed here; blank or absent
-   keeps what the server holds. Sending the loaded value back would revive a
+   rotated elsewhere, a method is taken away or the tripwire freezes the
+   account, so whatever the server keeps when it is blank or absent goes out
+   only if it was changed here. Sending the loaded value back would revive a
    retired token or a frozen account. */
 function saveDoc() {
-  const E = S.E;
+  const doc = collect(), was = S.was;
   // An emptied outbound field is an explicit clear, sent as "none".
   const outTok = id => {
     const d = $(id).dataset;
     return !S.createMode && d.real === d.saved ? "" : (d.real || "none");
   };
-  const doc = { ...E,
-    a: { ...E.a, inbound_token: "", outbound_token: outTok("ea-tout") },
-    b: { ...E.b, inbound_token: "", outbound_token: outTok("eb-tout") } };
-  if (!S.createMode && E.enabled === S.savedEnabled) delete doc.enabled;
+  doc.a.inbound_token = doc.b.inbound_token = "";
+  doc.a.outbound_token = outTok("ea-tout");
+  doc.b.outbound_token = outTok("eb-tout");
+  if (S.createMode) return doc;
+  for (const k of ["enabled", "drop_unmapped", "strict_transforms"])
+    if (doc[k] === !!was[k]) delete doc[k];
+  if (doc.rate_limit_per_min === (was.rate_limit_per_min || 0)) delete doc.rate_limit_per_min;
+  for (const s of ["a", "b"])
+    if (doc[s].inbound_methods.join() === methodsOf(was[s]).join()) delete doc[s].inbound_methods;
   return doc;
 }
 
+/* What somebody else has changed since the form was loaded and doc would put
+   back. The settings are compared, not updated_at: a rotation, a freeze and the
+   discovery window move that as well, and a save undoes none of them. */
+function lostBy(doc, was, now) {
+  const out = [];
+  const check = (what, before, there, mine, shown) => {
+    const [b, t, m] = [before, there, mine].map(v => JSON.stringify(v));
+    if (m !== undefined && b !== t && m !== t) out.push(shown === undefined ? what : `${what}: ${shown || "empty"}`);
+  };
+  check("Name", was.name, now.name, doc.name, now.name);
+  for (const s of ["a", "b"]) {
+    const side = "Side " + s.toUpperCase(), w = was[s], n = now[s], d = doc[s];
+    check(side + " label", w.label, n.label, d.label, n.label);
+    check(side + " target URL", w.target_url, n.target_url, d.target_url, n.target_url);
+    check(side + " outbound token", w.outbound_token, n.outbound_token,
+      d.outbound_token === "" ? undefined : d.outbound_token === "none" ? "" : d.outbound_token);
+    check(side + " allowed methods", methodsOf(w), methodsOf(n), d.inbound_methods, methodsOf(n).join(", "));
+  }
+  check("Field map", was.map, now.map, doc.map);
+  check("Upstream timeout", was.timeout_sec, now.timeout_sec, doc.timeout_sec, now.timeout_sec);
+  check("Rate limit", was.rate_limit_per_min || 0, now.rate_limit_per_min || 0, doc.rate_limit_per_min, String(now.rate_limit_per_min || 0));
+  return out;
+}
+
 $("btn-save").addEventListener("click", () => change(async () => {
-  collect();
-  const E = S.E, create = S.createMode, sent = formNow();
-  const saved = await api("/api/admin/accounts" + (create ? "" : "/" + encodeURIComponent(E.id)),
-    { method: create ? "POST" : "PUT", body: JSON.stringify(saveDoc()) });
+  const E = S.E, create = S.createMode, was = S.was, doc = saveDoc(), sent = formNow();
+  const body = JSON.stringify(doc);   // the map goes on being typed in
+  const url = "/api/admin/accounts" + (create ? "" : "/" + encodeURIComponent(E.id));
+  if (!create) {
+    const lost = lostBy(JSON.parse(body), was, await api(url));
+    if (lost.length && !confirm(`"${E.id}" was changed elsewhere after it was opened here. There it has now:\n\n` +
+        lost.join("\n") + "\n\nOK saves what is on this screen over that. Cancel saves nothing and keeps your work " +
+        "here, so you can look at the account in another tab first."))
+      throw new Error("Not saved. Changed elsewhere since it was opened here: " + lost.join("; "));
+  }
+  const rows = [...E.map];
+  $("map-rows").querySelectorAll("[aria-invalid]").forEach(unmark);
+  const saved = await api(url, { method: create ? "POST" : "PUT", body }).catch(e => {
+    if (S.E === E) markRows(e.fields || [], rows);
+    throw e;
+  });
   toast(create ? "Account created" : "Saved");
   const tw = await tripwireOf(saved.id);   // enabling an account arms it again
   if (S.E !== E) return;   // another account is open by now
@@ -1325,12 +1422,12 @@ function renderDiscovery() {
 function addPairFromDiscovery(path, dir) {
   const key = dir === "a2b" ? "a" : "b";
   if (S.E.map.some(p => p[key] === path)) { toast(`"${path}" is already mapped`); return; }
-  const blank = S.E.map.find(p => !p.a && !p.b);
-  if (blank) blank[key] = path; else S.E.map.push({ a: key === "a" ? path : "", b: key === "b" ? path : "" });
+  let at = S.E.map.findIndex(p => !p.a && !p.b);
+  if (at < 0) at = S.E.map.push({ a: "", b: "" }) - 1;
+  S.E.map[at][key] = path;
   renderMapRows();
   toast(`Added ${path} — fill in the other side, then Save`);
-  const rows = $("map-rows").querySelectorAll(key === "a" ? ".ib" : ".ia");
-  if (rows.length) rows[rows.length - 1].focus();
+  $("map-rows").querySelectorAll(key === "a" ? ".ib" : ".ia")[at].focus();
 }
 
 const setDiscovery = (minutes) => discover({ method: "POST", body: JSON.stringify({ minutes }) },
@@ -1402,8 +1499,10 @@ $("btn-test").addEventListener("click", async () => {
 /* integration snippets */
 // One curl per method the side may send. A body method sends JSON; GET and
 // DELETE send the same fields in the query string, which curl -G builds.
+// A token set over the API may have an apostrophe, which would end the quotes.
+const quoted = (tok) => tok.replaceAll("'", "'\\''");
 function curlFor(method, url, tok) {
-  const auth = `-H 'Authorization: Bearer ${tok || "<inbound token>"}'`;
+  const auth = `-H 'Authorization: Bearer ${quoted(tok || "<inbound token>")}'`;
   if (bodyless(method))
     return `curl -G -X ${method} ${url} \\\n  ${auth} \\\n  --data-urlencode 'field=value'`;
   return `curl -X ${method} ${url} \\\n  ${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"field":"value"}'`;
@@ -1420,7 +1519,7 @@ function renderIntegration() {
     const tok = ep.inbound_token;
     const { methods, text } = curlsFor(ep, url);
     // Every occurrence: with several methods the token appears in each curl.
-    const curlMasked = tok ? text.split(tok).join(mask(tok)) : text;
+    const curlMasked = tok ? text.split(quoted(tok)).join(mask(tok)) : text;
     const how = methods.length === 1 && methods[0] === "POST"
       ? `${esc(from)} POSTs here with its inbound token; xlate translates and delivers to ${esc(to)}.`
       : `${esc(from)} may send ${methods.join(", ")} here with its inbound token; xlate translates and delivers the same method to ${esc(to)}.` +
@@ -1459,13 +1558,16 @@ function stClass(c) {
   if (!c) return "";
   return c < 300 ? "st-2xx" : c < 400 ? "st-3xx" : c < 500 ? "st-4xx" : "st-5xx";
 }
+const LOG_ROWS = 1000;   // the server gives up to 5000, which take a second to draw at every poll
 async function loadLogs() {
   try {
     const q = $("log-account").value;
-    const r = await api("/api/admin/logs?limit=200" + (q ? "&account=" + encodeURIComponent(q) : ""));
+    const r = await api("/api/admin/logs?limit=" + LOG_ROWS + (q ? "&account=" + encodeURIComponent(q) : ""));
     if ($("log-account").value !== q) return;   // another account was picked meanwhile
+    dropError("logs");
     const rows = r.entries || [];
     $("log-cap").textContent = r.size;
+    $("log-cut").textContent = rows.length < LOG_ROWS || r.size <= LOG_ROWS ? "" : `, the newest ${rows.length} shown`;
     $("log-empty").classList.toggle("hidden", rows.length > 0);
     $("log-body").innerHTML = rows.map(e => {
       // Not an else-chain of two: tripwire bookkeeping entries carry
@@ -1489,7 +1591,7 @@ async function loadLogs() {
         <td class="hint" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.err || "")}">${esc(e.err || "")}</td>
       </tr>`;
     }).join("");
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { toast(e.message, true, "logs"); }
 }
 $("btn-logs").addEventListener("click", loadLogs);
 $("log-account").addEventListener("change", loadLogs);
@@ -1543,7 +1645,8 @@ async function loadDash() {
   try {
     [d, accounts] = await Promise.all([api("/api/admin/stats"), api("/api/admin/accounts")]);
     tw = await api("/api/admin/tripwire").catch(() => ({}));
-  } catch (e) { toast(e.message, true); return; }
+  } catch (e) { toast(e.message, true, "dash"); return; }
+  dropError("dash");
   S.accounts = accounts || [];
   tw = tw || {};
   const s = d.stats, rows = new Map((s.accounts || []).map(r => [r.account, r]));
@@ -1683,6 +1786,7 @@ function renderTopo() {
   const key = width + "|" + lanes.map(l => [l.acct.id, l.status, l.acct.a.label, l.acct.b.label,
     l.acct.a.target_url, l.acct.b.target_url, laneFlow(l).join()].join("\u0001")).join("\u0002");
   if (key !== D.topoKey) {
+    const at = document.activeElement.closest(".lane-node");
     $("topo-a").innerHTML = lanes.map(l => laneNode(l, "a")).join("") ||
       `<p class="topo-none">No integrations yet</p>`;
     $("topo-b").innerHTML = lanes.map(l => laneNode(l, "b")).join("");
@@ -1690,6 +1794,10 @@ function renderTopo() {
     D.topoKey = width > 0 ? key : "";
     renderTicker(false);
     applyHover();
+    // Keyboard focus stays on its lane, as in renderRollup.
+    const node = at && [...document.querySelectorAll(".lane-node")].find(n =>
+      n.dataset.lane === at.dataset.lane && n.classList.contains("side-a") === at.classList.contains("side-a"));
+    if (node) node.focus({ preventScroll: true });
   }
   const fl = $("topo-fields"), ms = $("topo-ms");
   if (fl) fl.textContent = D.fields;
@@ -1802,7 +1910,7 @@ function renderVitals(d) {
       (s.denied || 0) + " unauthorised · " + (s.blocked || 0) + " locked out" +
       (s.limited ? " · " + s.limited + " rate limited" : "")],
     ["Upstream failures", fmtCount(s.server_err), s.server_err ? "bad" : "",
-      (s.upstream_err ? fmtCount(s.upstream_err) + " " : "") + "could not be delivered"],
+      "5xx answers and failed forwards" + (s.upstream_err ? " · " + fmtCount(s.upstream_err) + " as 502" : "")],
     ["Translation warnings", fmtCount(s.warnings), s.warnings ? "warn" : "", "collisions or unconverted values"],
     ["Data relayed", fmtBytes((s.req_bytes || 0) + (s.resp_bytes || 0)), "",
       fmtBytes(s.req_bytes) + " in · " + fmtBytes(s.resp_bytes) + " out"],

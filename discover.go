@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Field discovery answers the onboarding question: a partner is POSTing
@@ -126,6 +127,8 @@ func (s *SchemaStore) Observe(account string, dir Direction, payload map[string]
 		root = arr
 	}
 	walkShape("", root, 0, false, func(path, typ string, mappable bool) {
+		// Names that each fit can add up to a path that no map takes.
+		mappable = mappable && utf8.RuneCountInString(path) <= maxPathLen
 		if i, dup := at[path]; dup {
 			found[i].mappable = found[i].mappable || mappable
 			if !containsString(found[i].types, typ) {
@@ -345,9 +348,13 @@ func joinPath(prefix, key string) string {
 }
 
 // safeKey bounds and sanitises a partner-supplied JSON key before it can
-// reach a log line or an API response.
+// reach a log line or an API response. The limit is in characters, like those of
+// a map, so that a name in Chinese is not cut at a third of the length.
 func safeKey(k string) string {
-	k = safeLogValue(k, maxDiscoverKeyLen)
+	k = safeLogValue(k, utf8.UTFMax*maxDiscoverKeyLen)
+	if r := []rune(k); len(r) > maxDiscoverKeyLen {
+		k = string(r[:maxDiscoverKeyLen]) + "…"
+	}
 	if k == "" {
 		return strconv.Quote("")
 	}
@@ -370,11 +377,22 @@ func (a *Account) discovering() bool {
 
 // suggestPairs turns an observed schema into starter mapping rows, so
 // the operator can wire a partner from what they actually sent instead
-// of retyping it. Only mappable scalar paths are offered.
+// of retyping it. Only mappable scalar paths are offered, and only rows that can
+// be saved together: a field that came as null once and as an object or an array
+// another time is offered by what is in it, and one that came as an object and
+// as an array by the fields of the array.
 func suggestPairs(rep DiscoveryReport, dir Direction) []FieldPair {
 	out := make([]FieldPair, 0, len(rep.Fields))
+	var both []string
 	for _, f := range rep.Fields {
-		if !f.Mappable || strings.Contains(f.Path, mapKeyPlaceholder) {
+		if containsString(f.Types, "object") && containsString(f.Types, "array") {
+			both = append(both, f.Path+".")
+		}
+	}
+	for _, f := range rep.Fields {
+		if !f.Mappable || strings.Contains(f.Path, mapKeyPlaceholder) ||
+			containsString(f.Types, "object") || containsString(f.Types, "array") ||
+			slices.ContainsFunc(both, func(p string) bool { return strings.HasPrefix(f.Path, p) }) {
 			continue
 		}
 		if dir == AtoB {

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -145,6 +149,53 @@ func TestPersistWritesAreAtomicAndComplete(t *testing.T) {
 	}
 }
 
+// Without both syncs a power cut can leave the new name on a file that never
+// reached the disk, or the old name after the change was confirmed. Nothing
+// else shows that one is missing.
+func TestASaveIsSyncedBeforeAndAfterTheRename(t *testing.T) {
+	s := newStore(t)
+	accountsIn := func(path string) int {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return 0
+		}
+		var st State
+		if err := json.Unmarshal(b, &st); err != nil {
+			t.Errorf("%s is not whole: %v", filepath.Base(path), err)
+		}
+		return len(st.Accounts)
+	}
+	var steps []string
+	s.syncFn = func(f *os.File) error {
+		steps = append(steps, f.Name())
+		switch f.Name() {
+		case s.path + ".tmp":
+			if accountsIn(f.Name()) != 1 || accountsIn(s.path) != 0 {
+				t.Error("the file has to be synced when it is written and before it is in place")
+			}
+		case filepath.Dir(s.path):
+			if accountsIn(s.path) != 1 {
+				t.Error("the directory was synced before the rename")
+			}
+		}
+		return nil
+	}
+	if _, err := s.Create(asInput(Account{ID: "acme"})); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{s.path + ".tmp", filepath.Dir(s.path)}; !slices.Equal(steps, want) {
+		t.Errorf("synced %q, want %q", steps, want)
+	}
+	// Contents that did not reach the disk are not put in place of the old ones.
+	s.syncFn = func(*os.File) error { return io.ErrShortWrite }
+	if _, err := s.Create(asInput(Account{ID: "ghost"})); err == nil {
+		t.Error("a failed sync was taken for a save")
+	}
+	if n := accountsIn(s.path); n != 1 || s.Count() != 1 {
+		t.Errorf("after a failed sync: %d accounts on disk, %d in memory, want 1", n, s.Count())
+	}
+}
+
 func TestPersistLeavesNoTempFileOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	s, err := OpenStore(filepath.Join(dir, "sub", "state.json"))
@@ -275,6 +326,92 @@ func symlink(t *testing.T, to, at string) {
 	}
 }
 
+// Release tools keep releases/N, a link "current" to one of them, and in it
+// relative links to what all of them share. The ".." in those was taken off the
+// name "current" and not off the directory it leads to, so a start looked in a
+// place where nothing was and came up without accounts.
+func TestALinkBehindALinkedDirectory(t *testing.T) {
+	for name, c := range map[string]struct {
+		links  [][2]string // where, and what it says; the first one is given to xlate
+		shared string      // where that leads to
+	}{
+		"one link":            {[][2]string{{"releases/1/f", "../../shared/f"}}, "shared"},
+		"a chain":             {[][2]string{{"releases/1/f", "../middle/f"}, {"releases/middle/f", "../../shared/g"}, {"shared/g", "f"}}, "shared"},
+		"through a directory": {[][2]string{{"releases/1/f", "../../also/f"}}, "shared"},
+		"no such place yet":   {[][2]string{{"releases/1/f", "../../new/place/f"}}, "new/place"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(releaseLocks) // before the directory goes, or Windows keeps it
+			root := filepath.Join(t.TempDir(), "srv", "xlate")
+			for _, d := range []string{"releases/1", "releases/middle", "shared"} {
+				if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			symlink(t, filepath.FromSlash("releases/1"), filepath.Join(root, "current"))
+			symlink(t, "shared", filepath.Join(root, "also"))
+			for _, l := range c.links {
+				symlink(t, filepath.FromSlash(l[1]), filepath.Join(root, l[0]))
+			}
+			link, real := filepath.Join(root, "current", "f"), filepath.Join(root, c.shared, "f")
+
+			if err := claimFiles(link, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := claimFiles(real, ""); !errors.Is(err, errLockHeld) {
+				t.Errorf("a second instance came in by the real name: %v", err)
+			}
+			s, err := OpenStore(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Create(asInput(Account{ID: "kept"})); err != nil {
+				t.Fatal(err)
+			}
+			// The system is the judge of where the link leads.
+			byLink, err := os.ReadFile(link)
+			if err != nil {
+				t.Fatalf("not where the link leads: %v", err)
+			}
+			if byName, err := os.ReadFile(real); err != nil || !bytes.Equal(byLink, byName) {
+				t.Errorf("not in the shared directory: %v", err)
+			}
+			if again, err := OpenStore(link); err != nil || again.Count() != 1 {
+				t.Errorf("the next start does not see the account: %v", err)
+			}
+			if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("the save replaced the link: %v", err)
+			}
+		})
+	}
+}
+
+// Relative to the working directory, which is how the default is given.
+func TestALinkFromTheWorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"releases/1", "shared"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real := filepath.Join(root, "shared", "f")
+	if err := os.WriteFile(real, []byte(`{"version":1,"accounts":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlink(t, filepath.FromSlash("releases/1"), filepath.Join(root, "current"))
+	symlink(t, filepath.FromSlash("../../shared/f"), filepath.Join(root, "releases", "1", "f"))
+	want, err := os.Stat(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for wd, name := range map[string]string{".": "current/f", "current": "f", "shared": "../current/f"} {
+		t.Chdir(filepath.Join(root, wd))
+		if got, err := os.Stat(followLinks(filepath.FromSlash(name))); err != nil || !os.SameFile(got, want) {
+			t.Errorf("%s in %s: %s, %v", name, wd, followLinks(name), err)
+		}
+	}
+}
+
 // A save puts a new file in place of the old one. In place of a link to it, that
 // left the file the link leads to as it was, credentials included, and whoever
 // backs that file up went on backing up yesterday's.
@@ -307,6 +444,11 @@ func TestASaveKeepsALinkedStateFile(t *testing.T) {
 	symlink(t, "loop.json", loop)
 	if _, err := OpenStore(loop); err == nil {
 		t.Error("a link to itself was opened")
+	}
+	symlink(t, "two.json", filepath.Join(dir, "one.json"))
+	symlink(t, "one.json", filepath.Join(dir, "two.json"))
+	if _, err := OpenStore(filepath.Join(dir, "one.json")); err == nil {
+		t.Error("two links to each other were opened")
 	}
 }
 
@@ -415,6 +557,33 @@ func TestAnAccountThatBreaksARuleIsServedWithAWarning(t *testing.T) {
 	}
 	if _, _, err := s.Update(asInput(*a)); err == nil {
 		t.Error("saving it again was accepted")
+	}
+}
+
+// The same for a layout with the offset of an example, which could be saved up to
+// 0.5.3: refused from now on, and served as before where it is already there.
+func TestAStoredLayoutWithACopiedOffsetKeepsWorking(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	const doc = `{"version":1,"accounts":[{"id":"old","enabled":true,"a":{"inbound_token":"review-inbound-a-0001"},"b":{"inbound_token":"review-inbound-b-0001"},` +
+		`"map":[{"a":"at","b":"when","transform":{"kind":"date","a_format":"rfc3339","b_format":"2006-01-02T15:04:05-08:00"}}]}]}`
+	if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := captureLog(t)
+	s, err := OpenStore(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := logs.String(); strings.Count(out, "WARNING") != 1 || !strings.Contains(out, "[map[0].transform.b_format]") {
+		t.Errorf("want one warning that names the format:\n%s", out)
+	}
+	a, _ := s.Get("old")
+	res := Translate(map[string]any{"at": "2026-08-06T10:30:45Z"}, a.Map, AtoB, TranslateOptions{Strict: true})
+	if res.Applied != 1 || res.Warned != 0 || res.Out["when"] != "2026-08-06T10:30:45-08:00" {
+		t.Errorf("it no longer converts as it did: %+v", res)
+	}
+	if _, _, err := s.Update(asInput(*a)); err == nil || !strings.Contains(err.Error(), "-07:00") {
+		t.Errorf("saving it again: %v", err)
 	}
 }
 

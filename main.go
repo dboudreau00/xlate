@@ -28,7 +28,7 @@ import (
 	"time"
 )
 
-const version = "0.5.3"
+const version = "0.5.4"
 
 // maxBodyCeiling is the most -max-body may be. A message is held in memory, so
 // a larger cap is a mistake, and near the top of int64 the limit on an answer
@@ -79,10 +79,13 @@ func main() {
 		tripLock      = flag.Duration("trip-lock", defaultTripLock, "lockout duration in mode=lock, and in mode=freeze if an account cannot be saved as disabled")
 		tripMode      = flag.String("trip-mode", "lock", "tripwire action: lock | freeze | alert")
 
-		trustProxy  = flag.Bool("trust-proxy", false, "trust the first X-Forwarded-For hop for client IPs (only behind a proxy that strips it)")
+		trustProxy  = flag.Bool("trust-proxy", false, "trust the first X-Forwarded-For hop for client IPs (only behind a proxy that replaces the header)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
+	if err := checkArgs(flag.CommandLine); err != nil {
+		log.Fatal(err)
+	}
 
 	if *showVersion {
 		fmt.Println("xlate " + version)
@@ -204,6 +207,7 @@ func main() {
 	srv.trustProxy = *trustProxy
 	hs := newHTTPServer(*listen, srv.routes())
 	hs.TLSConfig.Certificates = certs
+	cut := cuttable(hs)
 
 	scheme := "http"
 	if *tlsCert != "" && *tlsKey != "" {
@@ -230,17 +234,9 @@ func main() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
-		// Drain for as long as the slowest in-flight upstream call could
-		// legitimately take, plus a margin — a fixed short window would
-		// cut off live requests and close the audit trail under handlers
-		// that are still emitting.
-		drain := store.MaxTimeout() + 5*time.Second
-		log.Printf("shutting down (draining up to %s)", drain)
-		ctx, cancel := context.WithTimeout(context.Background(), drain)
-		defer cancel()
-		if err := hs.Shutdown(ctx); err != nil {
-			log.Printf("shutdown: drain window expired with requests still in flight: %v", err)
-		}
+		window := drainWindow(store)
+		log.Printf("shutting down (draining up to %s)", window)
+		finish(hs, cut, window)
 		if !srv.alerter.Wait(alertDrain) {
 			log.Printf("shutdown: an alert is still on its way after %s; what becomes of it is not on the trail", alertDrain)
 		}
@@ -261,6 +257,67 @@ func main() {
 		log.Fatalf("serve: %v", err)
 	}
 	<-done
+}
+
+// checkArgs refuses what flag.Parse lets through. It stops at the first word that
+// is no flag, and every flag after that one, the state file and the trail among
+// them, would be dropped without a word. The word may be half of a secret with a
+// space in it, so only its place is named.
+//
+// An empty -verify-audit is what a script passes when its variable is not set. It
+// would start a gateway in place of the check.
+func checkArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("argument %d is not a flag, and nothing after it would be read; put a value that has spaces in quotes, and write a yes/no flag on its own or with =, as in -trust-proxy=true", len(os.Args)-fs.NArg())
+	}
+	var err error
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "verify-audit" && f.Value.String() == "" {
+			err = errors.New("-verify-audit needs the path of a trail")
+		}
+	})
+	return err
+}
+
+// drainWindow is how long a stop lets requests finish by themselves: as long as
+// the slowest upstream call may take, plus a margin.
+func drainWindow(store *Store) time.Duration { return store.MaxTimeout() + 5*time.Second }
+
+// cutGrace is how long requests that were cut have to write their record and
+// their answer. With the longest window and alertDrain it has to stay under the
+// 330 seconds that deploy/xlate.service gives.
+const cutGrace = 5 * time.Second
+
+// errStopping is why the context of a request ended that a stop has cut.
+var errStopping = errors.New("xlate is stopping")
+
+// cuttable gives the requests of hs a context that cut ends.
+func cuttable(hs *http.Server) (cut func()) {
+	base, cancel := context.WithCancelCause(context.Background())
+	hs.BaseContext = func(net.Listener) context.Context { return base }
+	return func() { cancel(errStopping) }
+}
+
+// finish takes no new requests and lets those in flight end within window. A
+// request can take longer: its body has 30 seconds to arrive before the account's
+// timeout begins, and it may have started under a longer timeout than any account
+// has now. The process used to end under it, with the destination perhaps done
+// and nothing on the trail. So what is left is cut, and each handler writes down
+// that the outcome is not known. One that is stuck does not hold up the stop.
+func finish(hs *http.Server, cut func(), window time.Duration) {
+	wait := func(limit time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		return hs.Shutdown(ctx)
+	}
+	if wait(window) == nil {
+		return
+	}
+	log.Print("shutdown: drain window expired with requests still in flight; cutting them")
+	cut()
+	if err := wait(cutGrace); err != nil {
+		log.Printf("shutdown: requests are still in flight %s after they were cut: %v", cutGrace, err)
+	}
 }
 
 // alertDrain is how long a stop waits for alerts that are being delivered. Two

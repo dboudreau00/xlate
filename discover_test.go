@@ -625,6 +625,76 @@ func TestDiscoverySuggestsMappablePairsOnly(t *testing.T) {
 	}
 }
 
+// The starter rows are there to be filled in and saved. A field that is null in
+// one message and an object or a list in the next was offered twice over, as
+// itself and by what is in it, and a map does not take both.
+func TestStarterRowsCanBeSavedTogether(t *testing.T) {
+	for name, tc := range map[string]struct {
+		seen []string
+		want string
+	}{
+		"null, then an object": {[]string{`{"customer":null,"n":1}`, `{"customer":{"id":1},"n":1}`}, "customer.id n"},
+		"null, then a list":    {[]string{`{"lines":null}`, `{"lines":[{"sku":"s"}]}`}, "lines[].sku"},
+		"a value, then both":   {[]string{`{"x":"v"}`, `{"x":{"a":1}}`, `{"x":[{"a":1,"b":2}]}`}, "x[].a x[].b"},
+		"one line, then two":   {[]string{`{"o":{"l":{"sku":1}}}`, `{"o":{"l":[{"sku":1},{"sku":2}]}}`}, "o.l[].sku"},
+		"always null":          {[]string{`{"note":null}`}, "note"},
+		"inside elements":      {[]string{`{"l":[{"tax":null},{"tax":{"rate":1}}]}`}, "l[].tax.rate"},
+	} {
+		s := NewSchemaStore()
+		for _, p := range tc.seen {
+			s.Observe("x", AtoB, mustObj(t, p))
+		}
+		rows := suggestPairs(s.Report("x", AtoB), AtoB)
+		var got []string
+		for i := range rows {
+			got = append(got, rows[i].A)
+			rows[i].B = fmt.Sprintf("f%d", i)
+			if strings.Contains(rows[i].A, "[]") {
+				rows[i].B = "arr[]." + rows[i].B
+			}
+		}
+		if strings.Join(got, " ") != tc.want {
+			t.Errorf("%s: got %v, want %s", name, got, tc.want)
+		}
+		if ve := validateAccountDoc(&Account{ID: "x", Map: rows}); len(ve) > 0 {
+			t.Errorf("%s: the starter rows cannot be saved: %v", name, ve)
+		}
+	}
+}
+
+// A map takes names of any script by their characters, so discovery must not
+// call one unmappable for its bytes.
+func TestDiscoveryCountsCharactersNotBytes(t *testing.T) {
+	for _, c := range []string{"k", "é", "客", "\U0001f98a"} {
+		for n, mappable := range map[int]bool{maxDiscoverKeyLen: true, maxDiscoverKeyLen + 1: false, 40 * maxDiscoverKeyLen: false} {
+			s := NewSchemaStore()
+			s.Observe("x", AtoB, map[string]any{strings.Repeat(c, n): "v"})
+			f := s.Report("x", AtoB).Fields[0]
+			want := strings.Repeat(c, min(n, maxDiscoverKeyLen))
+			if !mappable {
+				want += "…"
+			}
+			if f.Mappable != mappable || f.Path != want {
+				t.Errorf("%d of %q: mappable %v, listed as %q", n, c, f.Mappable, f.Path)
+			}
+		}
+	}
+}
+
+// Every name fits and the path does not: a starter row with it was refused.
+func TestDiscoveryOffersNoPathLongerThanAMapTakes(t *testing.T) {
+	name := strings.Repeat("客", 63)
+	for last, mappable := range map[string]bool{name + "客": false, name: true} {
+		s := NewSchemaStore()
+		s.Observe("x", AtoB, map[string]any{name + "客": map[string]any{name: map[string]any{name: map[string]any{last: "v"}}}})
+		rep := s.Report("x", AtoB)
+		path := strings.Join([]string{name + "客", name, name, last}, ".")
+		if got := len(suggestPairs(rep, AtoB)) == 1; got != mappable || (validateDotPath(path) == nil) != mappable {
+			t.Errorf("%d characters: offered %v, a map takes it: %v", len([]rune(path)), got, validateDotPath(path))
+		}
+	}
+}
+
 func TestDiscoveryPathCountIsBounded(t *testing.T) {
 	ts := newAPI(t)
 	acct := mustCreate(t, ts, map[string]any{"id": "wide", "enabled": true})

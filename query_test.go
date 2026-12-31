@@ -314,6 +314,21 @@ func TestSameParam(t *testing.T) {
 			t.Errorf("%q beside scope[tenant]: want %v", name, same)
 		}
 	}
+	// And one level further down: PHP puts a list in the place of the value, or
+	// the value in the place of the list.
+	for _, tc := range []struct {
+		name, have string
+		same       bool
+	}{
+		{"scope[tenant][0]", "scope[tenant]", true}, {"scope[tenant][x][y]", "scope[tenant]", true}, {"SCOPE[Tenant][x]", "scope[tenant]", true},
+		{"scope[tenant]x", "scope[tenant]", true}, {"scope[tenant]x[y]", "scope[tenant]", true}, // it ignores the x
+		{"a[b]", "a[b][c]", true}, {"a", "a[b][c]", true}, {"a[b][c][d]", "a[b][c]", true},
+		{"a[b][d]", "a[b][c]", false}, {"a[c]", "a[b][c]", false}, {"scope[tenants][x]", "scope[tenant]", false}, {"scope[other][tenant]", "scope[tenant]", false},
+	} {
+		if sameParam(tc.name, tc.have) != tc.same {
+			t.Errorf("%q beside %s: want %v", tc.name, tc.have, tc.same)
+		}
+	}
 }
 
 func TestWithQueryCannotMoveTheDestination(t *testing.T) {

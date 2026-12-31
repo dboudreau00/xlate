@@ -89,6 +89,16 @@ func (l *RateLimiter) Allow(account string, dir Direction, perMin int) *RateRefu
 	return r
 }
 
+// Unreported puts back a count whose record could not be written, for the next
+// record to carry.
+func (l *RateLimiter) Unreported(account string, dir Direction, refused int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b := l.m[rateKey{account, dir}]; b != nil {
+		b.held += refused
+	}
+}
+
 // Forget drops an account's buckets, so a deleted account's state does not
 // linger and a recreated id starts clean.
 func (l *RateLimiter) Forget(account string) {

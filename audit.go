@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -367,5 +368,45 @@ func parseRecord(raw []byte, size int64) (*AuditRecord, error) {
 	if err := dec.Decode(r); err != nil {
 		return nil, err
 	}
-	return r, ensureNoTrailingData(dec)
+	if err := ensureNoTrailingData(dec); err != nil {
+		return nil, err
+	}
+	return r, checkNames(json.NewDecoder(bytes.NewReader(raw)), recordNames)
+}
+
+// recordNames are the fields of an AuditRecord as they are written.
+var recordNames = []string{"seq", "time", "actor", "event", "detail", "prev", "hash"}
+
+// checkNames refuses what the decoder takes for a field it knows: a name that is
+// there twice, of which it keeps the last, and one of the known names in other
+// letters ("EVENT"). Either would show a reader something the hash does not cover.
+// It is for a document that has been decoded, which bounds how deep it goes.
+func checkNames(dec *json.Decoder, known []string) error {
+	tok, err := dec.Token()
+	open, nested := tok.(json.Delim)
+	if err != nil || !nested {
+		return err
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		if open == '{' {
+			tok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			name, _ := tok.(string)
+			if seen[name] {
+				return fmt.Errorf("field %q is there twice", safeLogValue(name, maxLoggedFieldName))
+			}
+			if known != nil && !slices.Contains(known, name) {
+				return fmt.Errorf("unknown field %q", safeLogValue(name, maxLoggedFieldName))
+			}
+			seen[name] = true
+		}
+		if err := checkNames(dec, nil); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token() // the end of it
+	return err
 }

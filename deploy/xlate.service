@@ -1,10 +1,10 @@
-# systemd unit for xlate.
+# systemd unit for xlate. Run these where `go build -o xlate .` was run:
 #
 #   sudo useradd --system --no-create-home --shell /usr/sbin/nologin xlate
 #   sudo install -m 0755 xlate /usr/local/bin/xlate
 #   sudo install -d -o xlate -g xlate -m 0700 /var/lib/xlate /var/log/xlate
-#   sudo install -m 0600 -o root -g root xlate.env.example /etc/xlate.env   # then edit it: both values
-#   sudo install -m 0644 xlate.service /etc/systemd/system/xlate.service
+#   sudo install -m 0600 -o root -g root deploy/xlate.env.example /etc/xlate.env   # then edit it: both values
+#   sudo install -m 0644 deploy/xlate.service /etc/systemd/system/xlate.service
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now xlate
 #

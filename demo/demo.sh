@@ -119,7 +119,7 @@ echo "    northwind  refused attempts, a tripwire that fired"
 echo "    Activity   one row per request, metadata only"
 echo
 echo "  Verify the audit chain:"
-echo "    $work/xlate -verify-audit $work/trail.jsonl"
+echo "    \"$work/xlate\" -verify-audit \"$work/trail.jsonl\""
 echo "  Stop:"
 echo "    ./demo/stop.sh"
 echo

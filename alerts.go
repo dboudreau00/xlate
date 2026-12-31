@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,8 +23,8 @@ import (
 //
 // Semantics:
 //   - keyed by account: credential guessing is an account-level signal,
-//     and an attacker rotating source IPs must not evade it. Offending
-//     IPs are tallied for the alert payload, not for triggering.
+//     and an attacker rotating source IPs must not evade it. The IPs of
+//     the refusals that tripped it are for the alert, not for triggering.
 //   - only 401s feed the counter. 403s (disabled account) are an admin
 //     decision already; counting them would let a frozen account
 //     re-alarm forever.
@@ -36,7 +37,8 @@ import (
 //     restart clears it (documented).
 //   - freeze account.Enabled is persisted false; 403 until an admin
 //     re-enables it, which also re-arms. Survives restart. If the flag cannot
-//     be saved the account is locked instead, as in mode lock.
+//     be saved the account is locked instead, as in mode lock. It is also
+//     locked while the freeze is on its way to the disk.
 //   - alert  notify only, no blocking.
 type Tripwire struct {
 	Threshold int
@@ -48,26 +50,18 @@ type Tripwire struct {
 	m  map[string]*twState
 }
 
-// Retention bounds. Everything the tripwire keeps is sized by attacker
-// traffic, so both dimensions need a ceiling:
-//
-//   - samples: only the newest Threshold+1 timestamps can change the
-//     verdict, so older ones are dropped. Without this the slice grows
-//     to hold every refused attempt inside the window and the prune
-//     below re-scans all of them on every request — quadratic work under
-//     exactly the flood it exists to detect.
-//   - IPs: the tally is forensic colour for the alert's top-5, not a
-//     trigger. Past the cap, known addresses keep counting and new ones
-//     are ignored, so a source rotating through an IPv6 range cannot
-//     grow the map without bound.
+// Everything the tripwire keeps is sized by attacker traffic, so it needs a
+// ceiling. Only the newest Threshold+1 refusals can change the verdict, so older
+// ones are dropped. Without this the slice grows to hold every refused attempt
+// inside the window and the prune below re-scans all of them on every request:
+// quadratic work under exactly the flood it exists to detect.
 const (
-	maxTrackedIPs    = 1024
 	maxTripThreshold = 10000
 
 	defaultTripLock = 15 * time.Minute
 )
 
-// sampleCap is the most timestamps worth keeping for one account.
+// sampleCap is the most refusals worth keeping for one account.
 func (t *Tripwire) sampleCap() int {
 	n := t.Threshold + 1
 	if n < 1 {
@@ -80,12 +74,18 @@ func (t *Tripwire) sampleCap() int {
 }
 
 type twState struct {
-	times       []time.Time
-	ips         map[string]int
+	refused     []refusal
 	lockedUntil time.Time
 	tripped     bool
 	trips       int
-	firstAt     time.Time
+}
+
+// refusal keeps its address beside its time, so that an alert names those who
+// tripped it. A tally of its own outlived the window: it named addresses that
+// had done nothing for days, and once it was full not the attacker at all.
+type refusal struct {
+	at time.Time
+	ip string
 }
 
 // TripInfo is handed to the server when a trip fires so it can audit,
@@ -119,19 +119,13 @@ func (t *Tripwire) RecordDenied(account, ip string) *TripInfo {
 	now := time.Now()
 	st := t.m[account]
 	if st == nil {
-		st = &twState{ips: map[string]int{}}
+		st = &twState{}
 		t.m[account] = st
 	}
 	// Prune outside the window. The slice is capped at sampleCap, so this
 	// is bounded work per call rather than a scan of the whole flood.
 	cut := now.Add(-t.Window)
-	keep := st.times[:0]
-	for _, ts := range st.times {
-		if ts.After(cut) {
-			keep = append(keep, ts)
-		}
-	}
-	st.times = keep
+	st.refused = slices.DeleteFunc(st.refused, func(r refusal) bool { return !r.at.After(cut) })
 
 	// A fully drained window re-arms an "alert"-mode account so a later
 	// campaign alerts again. Without this an account alerts once per
@@ -139,38 +133,62 @@ func (t *Tripwire) RecordDenied(account, ip string) *TripInfo {
 	// stays tripped on purpose: the account is disabled until an admin
 	// enables it again (see Rearm), and "lock" re-arms in Gate when the lock
 	// expires.
-	if st.tripped && t.Mode == "alert" && len(st.times) == 0 && st.lockedUntil.IsZero() {
-		st.tripped = false
-		st.ips = map[string]int{}
+	if t.over(st, now) {
+		st.rearm()
 	}
 
-	st.times = append(st.times, now)
-	if lim := t.sampleCap(); len(st.times) > lim {
-		// copy handles the overlap; only the newest samples are retained.
-		st.times = append(st.times[:0], st.times[len(st.times)-lim:]...)
+	st.refused = append(st.refused, refusal{now, ip})
+	if lim := t.sampleCap(); len(st.refused) > lim {
+		// append handles the overlap; only the newest are retained.
+		st.refused = append(st.refused[:0], st.refused[len(st.refused)-lim:]...)
 	}
-	if _, known := st.ips[ip]; known || len(st.ips) < maxTrackedIPs {
-		st.ips[ip]++
-	}
-	if len(st.times) == 1 {
-		st.firstAt = now
-	}
-	if st.tripped || len(st.times) <= t.Threshold {
+	if st.tripped || len(st.refused) <= t.Threshold {
 		return nil
 	}
 	st.tripped = true
 	st.trips++
-	if t.Mode == "lock" {
+	switch t.Mode {
+	case "lock":
 		st.lockedUntil = now.Add(t.lockFor())
+	case "freeze":
+		// Until the freeze is saved, which takes several disk syncs. Its length
+		// is not that of -trip-lock, which may be shorter than those: Frozen
+		// ends it, and Lock replaces it.
+		st.lockedUntil = now.Add(defaultTripLock)
+	}
+	ips := map[string]int{}
+	for _, r := range st.refused {
+		ips[r.ip]++
 	}
 	return &TripInfo{
 		Account: account,
-		Count:   len(st.times),
-		FirstAt: st.times[0],
+		Count:   len(st.refused),
+		FirstAt: st.refused[0].at,
 		LastAt:  now,
-		TopIPs:  topIPs(st.ips, 5),
+		TopIPs:  topIPs(ips, 5),
 		Trips:   st.trips,
 	}
+}
+
+// over reports whether a trip has ended by itself: its lock has expired or, in
+// mode alert, no refusal is left in the window. Nothing happens at that moment,
+// so whoever looks next has to find out.
+func (t *Tripwire) over(st *twState, now time.Time) bool {
+	if !st.lockedUntil.IsZero() {
+		return !now.Before(st.lockedUntil)
+	}
+	return st.tripped && t.Mode == "alert" && t.inWindow(st, now) == 0
+}
+
+// inWindow counts the refusals that are not older than the window.
+func (t *Tripwire) inWindow(st *twState, now time.Time) (n int) {
+	cut := now.Add(-t.Window)
+	for _, r := range st.refused {
+		if r.at.After(cut) {
+			n++
+		}
+	}
+	return n
 }
 
 // Gate reports whether ingest for the account is currently locked and,
@@ -185,11 +203,12 @@ func (t *Tripwire) Gate(account string) (locked bool, remaining time.Duration) {
 	if st == nil || st.lockedUntil.IsZero() {
 		return false, 0
 	}
-	if rem := time.Until(st.lockedUntil); rem > 0 {
-		return true, rem
+	now := time.Now()
+	if t.over(st, now) {
+		st.rearm()
+		return false, 0
 	}
-	st.rearm()
-	return false, 0
+	return true, st.lockedUntil.Sub(now)
 }
 
 // rearm starts the count again but carries the cumulative trip count
@@ -197,11 +216,12 @@ func (t *Tripwire) Gate(account string) (locked bool, remaining time.Duration) {
 // different conversation from one on its first — and zeroing it made every
 // alert read as "trip_number: 1".
 func (st *twState) rearm() {
-	*st = twState{ips: map[string]int{}, trips: st.trips}
+	*st = twState{trips: st.trips}
 }
 
-// Rearm watches an account again that an admin has just enabled. A freeze
-// leaves the tripwire tripped, and tripped it neither counts nor alerts.
+// Rearm clears counter, lock, and tripped flag, for an admin who asks for it or
+// has just enabled the account: a freeze leaves the tripwire tripped, and tripped
+// it neither counts nor alerts.
 func (t *Tripwire) Rearm(account string) {
 	if t == nil {
 		return
@@ -224,6 +244,18 @@ func (t *Tripwire) Lock(account string) {
 	}
 }
 
+// Frozen ends the lock that kept the account closed while its freeze was saved.
+// The account is disabled now, and a lock left behind would keep it shut after an
+// admin has enabled it. It stays tripped. trip is the number of the trip that was
+// saved: the lock of a later one, after an admin was quicker, is not its own.
+func (t *Tripwire) Frozen(account string, trip int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if st := t.m[account]; st != nil && st.trips == trip {
+		st.lockedUntil = time.Time{}
+	}
+}
+
 // lockFor is LockFor, or the default where -trip-lock has none that would lock:
 // it is only checked at start for the mode that is named after it.
 func (t *Tripwire) lockFor() time.Duration {
@@ -233,8 +265,9 @@ func (t *Tripwire) lockFor() time.Duration {
 	return t.LockFor
 }
 
-// Reset clears counter, lock, and tripped flag (admin action).
-func (t *Tripwire) Reset(account string) {
+// Forget drops everything about an account that is deleted, the number of its
+// trips included. One made later under the same id begins at zero.
+func (t *Tripwire) Forget(account string) {
 	if t == nil {
 		return
 	}
@@ -254,18 +287,15 @@ func (t *Tripwire) Status(account string) map[string]any {
 	if st == nil {
 		return map[string]any{"state": "armed", "count": 0}
 	}
-	cut := time.Now().Add(-t.Window)
-	n := 0
-	for _, ts := range st.times {
-		if ts.After(cut) {
-			n++
-		}
+	now := time.Now()
+	if t.over(st, now) {
+		st.rearm()
 	}
-	out := map[string]any{"state": "armed", "count": n, "trips": st.trips}
+	out := map[string]any{"state": "armed", "count": t.inWindow(st, now), "trips": st.trips}
 	if st.tripped {
 		out["state"] = "tripped"
 	}
-	if rem := time.Until(st.lockedUntil); rem > 0 {
+	if rem := st.lockedUntil.Sub(now); rem > 0 {
 		out["state"] = "locked"
 		out["unlock_in_sec"] = int(rem.Seconds())
 	}
@@ -452,4 +482,8 @@ func (a *Alerter) post(body []byte) error {
 
 type httpStatusError struct{ code int }
 
-func (e *httpStatusError) Error() string { return "webhook returned " + http.StatusText(e.code) }
+// The number is what counts: many codes, those of a proxy in front of a receiver
+// that is down among them, have no name here.
+func (e *httpStatusError) Error() string {
+	return strings.TrimSpace(fmt.Sprintf("webhook returned %d %s", e.code, http.StatusText(e.code)))
+}

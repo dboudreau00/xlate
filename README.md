@@ -25,7 +25,7 @@ New here? **[TUTORIAL.md](TUTORIAL.md)** walks you from zero to two systems talk
 ## Quickstart
 
 ```sh
-go build -o xlate .
+go build -o xlate .       # on Windows: go build -o xlate.exe .
 ./xlate -listen :8080
 # admin token is printed on start; pin it for real use:
 XLATE_ADMIN_TOKEN=... ./xlate -state /var/lib/xlate/state.json \
@@ -51,7 +51,7 @@ At startup xlate uses the first of these that is set:
 
 ```text
 $ ./xlate -listen :8080
-2026/10/25 21:25:27 xlate 0.5.3 listening on :8080
+2026/10/25 21:25:27 xlate 0.5.4 listening on :8080
 2026/10/25 21:25:27 admin ui: http://localhost:8080/admin/
 2026/10/25 21:25:27 state: xlate.state.json (0 accounts)
 2026/10/25 21:25:27 audit: xlate.audit.jsonl (verify anytime: xlate -verify-audit xlate.audit.jsonl)
@@ -145,6 +145,7 @@ Every shot below is the embedded console running the demo (`./demo/demo.ps1 -Min
 | `-tls-cert` / `-tls-key` | | serve HTTPS directly (both or neither) |
 | `-audit` | `xlate.audit.jsonl` | hash-chained audit trail, a regular file (empty turns it off, which is not recommended) |
 | `-verify-audit FILE` | | verify a trail's hash chain and exit |
+| `-version` | | print the version and exit |
 | `-alert-webhook` | | absolute `http(s)` URL to POST tripwire alerts to |
 | `-alert-secret` | *(env `XLATE_ALERT_SECRET`)* | HMAC-SHA256 key for `X-Xlate-Signature` on alerts |
 | `-trip-threshold` | `5` | refused attempts tolerated per account; fires when **exceeded** (max 10000) |
@@ -153,7 +154,7 @@ Every shot below is the embedded console running the demo (`./demo/demo.ps1 -Min
 | `-trip-mode` | `lock` | tripwire action: `lock` \| `freeze` \| `alert` |
 | `-trust-proxy` | `false` | trust first `X-Forwarded-For` hop (only behind a proxy that replaces the header); an entry that is not an IP address is ignored |
 
-Flags are validated at startup, so a typo fails fast instead of producing a quietly misconfigured server. The placeholder values in `deploy/xlate.env.example` are refused too. The port is taken before the state file and the trail are opened, so a second copy started by mistake stops without touching them. On another port it stops too: a running xlate holds a lock on both files, in an empty `.lock` file beside each, which stays there. Where no lock can be had (a directory xlate may not write to, some network file systems), it says so in the log and starts.
+Flags are validated at startup, so a typo fails fast instead of producing a quietly misconfigured server. A word that is not a flag stops the start as well, because nothing after it would be read: write `-trust-proxy` or `-trust-proxy=true`, not `-trust-proxy true`. The placeholder values in `deploy/xlate.env.example` are refused too. The port is taken before the state file and the trail are opened, so a second copy started by mistake stops without touching them. On another port it stops too: a running xlate holds a lock on both files, in an empty `.lock` file beside each, which stays there. Where no lock can be had (a directory xlate may not write to, some network file systems), it says so in the log and starts.
 
 ## Data plane
 
@@ -167,7 +168,7 @@ Redirects are returned, never followed. If `target_url` has a query of its own, 
 
 The body of a POST, PUT or PATCH must be exactly one JSON object (or, where a row addresses one, one JSON array: see [Top-level arrays](#top-level-arrays)). Trailing bytes after it are refused rather than silently dropped, so xlate and the destination can never read the same request two different ways. It must be UTF-8, because anything else would arrive altered. (Half of a surrogate pair, such as an escaped `\ud83d` on its own, stands for no character and arrives as U+FFFD.) Correlation headers are checked for length and header-safety before they are forwarded.
 
-An answer is translated when its body is one JSON object (or an array a row addresses), whatever its `Content-Type` says. Many frameworks send JSON as `text/plain` or `text/html`, or with no label. The label is relayed as it came, and an answer without one goes out as `application/json`. A byte order mark in front of the JSON is dropped. Any other body is relayed byte for byte.
+An answer is translated when its body is one JSON object (or an array a row addresses), whatever its `Content-Type` says. Many frameworks send JSON as `text/plain` or `text/html`, or with no label. The label is relayed as it came, and an answer without one goes out as `application/json`. Byte order marks and white space in front of the JSON are dropped. Any other body is relayed byte for byte.
 
 An answer that begins like such a document and cannot be read as one (cut short, two documents, not UTF-8), or that is compressed in a way xlate did not ask for, is relayed as it came as well, with its `Content-Encoding`. It is then in the destination's field names, so on an account with a map it counts as a warning, and under [strict transforms](#strict-transforms) it is refused.
 
@@ -188,7 +189,7 @@ Errors are a stable envelope: `{"error": "<human>", "code": "<machine>"}`.
 | `429` | `account_locked` | tripwire lockout; `Retry-After` says when to return |
 | `429` | `rate_limited` | that side's [rate limit](#rate-limits) is spent; `Retry-After` says when to return |
 | `502` | `no_target` / `upstream_failed` / `upstream_read` / `upstream_oversize` / `bad_target` / `upstream_invalid` | destination problems. The reason is in the activity log and on the audit trail, never in the answer. The destination may have received the request and acted on it, except with `no_target` and `bad_target`; `upstream_invalid` is a response refused by strict transforms or by the [array](#arrays) rules |
-| `400` and up | `upstream_invalid` | the destination refused the request, and its answer cannot be shown because it does not fit the map. The status and `Retry-After` are the destination's own |
+| `400` and up | `upstream_invalid` / `upstream_read` / `upstream_oversize` | the destination refused the request, and its answer cannot be shown because it does not fit the map, broke off, or is over `-max-body`. The status and `Retry-After` are the destination's own |
 | `500` | `internal` | encode failure or recovered panic |
 
 Every route answers with this envelope, including unknown paths and wrong methods. The exceptions are redirects (`/` and `/admin` lead to the console, and a path that contains `//` or `..` leads to its cleaned form) and the plain-text error that Go's HTTP server sends for a request it will not read (malformed, more than 64 KiB of headers, or more than 500 of them).
@@ -213,8 +214,8 @@ A side may send POST unless the account grants it more. Set `inbound_methods` on
 
 - A pair applies to a parameter of that name. With `{"a": "payment_id", "b": "payment_proof"}`, `?payment_id=1` from A reaches B as `?payment_proof=1`. A dotted name addresses the same nested field it does in a body (`customer.id` and `party.ref`), and a date transform converts the value. Swapped pairs and collisions behave as they do for a body. An emptied container produces no parameter, so, unlike in a body, no container name crosses.
 - Values are strings. A repeated name (`id=1&id=2`) crosses as a list and is renamed whole; a transform needs a single value. A name with brackets (`filter[status]`) or an empty segment is not addressable by a pair, so it passes through unmapped, or is refused under **drop unmapped**.
-- **With drop unmapped, a parameter no row names refuses the request** with `400 validation_failed`, and the answer names it. A field dropped from a body is missing at the other side. A filter dropped from a query asks for more than was meant: `DELETE ?paymentId=1`, one letter off from `payment_id`, would go out as a DELETE of everything.
-- The destination's `target_url` may carry a query of its own (`https://b.example/api?key=...`). Translated parameters are appended after it, and it is sent byte for byte. A parameter with the name of one the target fixes is refused with `400`, so a partner cannot replace a credential you put there. Names are compared by their letters and digits only, because some destinations take `tenant.id`, `TENANT_ID` and `tenant_id[]` for the same parameter, and let a plain `scope` replace a fixed `scope[tenant]`.
+- **With drop unmapped, a parameter no row names refuses the request** with `400 validation_failed`, and the answer names it. A field dropped from a body is missing at the other side. A filter dropped from a query asks for more than was meant: `DELETE ?paymentId=1`, one letter off from `payment_id`, would go out as a DELETE of everything. A name below a mapped one counts as mapped, because the row moves all that is under it: `payment_id.id` goes out as `payment_proof.id`.
+- The destination's `target_url` may carry a query of its own (`https://b.example/api?key=...`). Translated parameters are appended after it, and it is sent byte for byte. A parameter with the name of one the target fixes is refused with `400`, so a partner cannot replace a credential you put there. Names are compared by their letters and digits only, because some destinations take `tenant.id`, `TENANT_ID` and `tenant_id[]` for the same parameter, and let a plain `scope` or a `scope[tenant][x]` replace a fixed `scope[tenant]`.
 - Also refused with `400 validation_failed`: a body on GET or DELETE, a query over 8 KiB or 100 values, a malformed one (`%zz`, `;` as a separator), a parameter name that is not valid UTF-8 (`%FF`), and `a=1&a.b=2`, where one name is both a value and the parent of another.
 - **Always strict.** A value that cannot be converted refuses the request with `422 transform_failed`, whatever `strict_transforms` says, and nothing is forwarded. So does one that cannot be put where the map wants it, because another parameter is in the way. A filter that travels on under the wrong name or in the wrong format can be ignored by the destination, which widens what a GET returns or what a DELETE removes. The response leg follows the account's setting, as for every method.
 
@@ -245,7 +246,7 @@ A `PUT` that omits `rate_limit_per_min` keeps the stored value; send `0` to remo
 - A path may not be a parent of another path on the same side: `customer` and `customer.id` together are ambiguous (extracting one shadows the other, and which wins depends on row order), so the pair is refused at config time. The same rule covers arrays: see [Arrays](#arrays).
 - Application is two-phase (extract all sources, then assign all destinations), so swapped pairs within one map cannot clobber each other.
 - Extracting the last key of a nested object leaves the empty parent in place — silently pruning containers is more surprising than an empty object.
-- Missing source: no-op. Destination collision: overwritten, surfaced as a warning (except where all that is replaced is the empty object the map itself has left). Unmapped fields pass through unless **drop unmapped** is set (requests only; responses are never drop-filtered).
+- Missing source: no-op. Destination collision: overwritten, surfaced as a warning (except where all that is replaced is an object without a value in it, such as the map itself leaves behind). Unmapped fields pass through unless **drop unmapped** is set (requests only; responses are never drop-filtered).
 - Destination unreachable (an intermediate segment of the destination path exists in the payload but is not an object): the value stays at its **source** path as it came, not converted, surfaced as a warning. If another row has delivered a value to that very place, the delivered one wins, and the warning says that the other was lost. A GET or DELETE is refused instead (see [Methods](#methods)). In every other failure of a single field the original data still flows.
 - Numbers survive verbatim (`json.Number`) — 64-bit IDs don't lose precision.
 
@@ -279,7 +280,7 @@ A path that starts with `[]` addresses the elements of a body that is itself an 
 `GET /t/acme/a2b`, with B answering `[{"product_code":"s1"}]`, gives the caller `[{"sku":"s1"}]`. It works wherever a body can be an array: the answer to any method, and the body of a POST, PUT or PATCH. Inside the elements everything is as it is for a named array.
 
 - **Opt-in.** A bare array is handled only if some row addresses the top level on the side the message comes from; for an answer, that is the destination's side. Without such a row nothing changes: a bare request body is `400 bad_json` and a bare answer is relayed raw, in the destination's field names. Once a row does address it, the `400` says "object or array".
-- **Bare on one side, wrapped on the other.** `{"a": "[].sku", "b": "data[].code"}` pairs A's bare list with B's `{"data": [...]}`. A bare list is wrapped on its way to the side that wraps. An object is unwrapped on its way to the side that does not only if its array is its only field: any other field would be lost, so the message is refused and those fields are named (`422 array_invalid` on a request, `502 upstream_invalid` on an answer). A paginated `{"data": [...], "total": 3}` therefore does not unwrap; map it as an object, with `data[].x` rows on both sides. With **drop unmapped**, a request does unwrap, and the other fields go as that setting always makes them go.
+- **Bare on one side, wrapped on the other.** `{"a": "[].sku", "b": "data[].code"}` pairs A's bare list with B's `{"data": [...]}`. A bare list is wrapped on its way to the side that wraps. An object is unwrapped on its way to the side that does not only if its array is its only field, also inside other objects (`result.items[].code`): any other field would be lost, so the message is refused and those fields are named (`422 array_invalid` on a request, `502 upstream_invalid` on an answer). A paginated `{"data": [...], "total": 3}` therefore does not unwrap; map it as an object, with `data[].x` rows on both sides. With **drop unmapped**, a request does unwrap, and the other fields go as that setting always makes them go.
 - **One map, both kinds of body.** Rows for objects and rows for a top-level array may share a map. An object ignores the `[]` rows, and a bare array ignores the others.
 - **Refused as a named array is,** with the array written `[]` and its elements `[3]`: more than 1,000 elements, an element that is not an object (so `[1, 2]` is refused), and, in strict mode, `[3].shipped` for a date that cannot be converted. Nothing is forwarded and no value is reported.
 - **Dry run and discovery.** The dry run takes an array as `payload` and previews it as it would be sent; it refuses one where the data plane would, for want of a row that addresses it. Discovery records a bare-array request as `[].sku`, and `[]` for an element that is not an object, so the starter rows have the form a map takes. It records what partners send to xlate, not what a destination answers, so rows for an answer are written from the destination's documentation.
@@ -291,13 +292,14 @@ A pair may carry `"transform": {"kind": "date", "a_format": ..., "b_format": ...
 
 Formats: named (`rfc3339`, `rfc3339nano`, `date`, `datetime`, `rfc1123`), epoch (`unix`, `unix_ms`: accepted as number or string, rendered as a JSON number), or any raw Go reference layout (`02/01/2006 15:04`).
 
-- **A time without an offset is UTC, in both directions.** `2026-08-06T23:30:00-05:00` goes out as `2026-08-07 04:30:00` in the format `datetime`, and comes back as the same instant. `rfc1123` is always written in UTC.
+- **A time without an offset is UTC, in both directions.** `2026-08-06T23:30:00-05:00` goes out as `2026-08-07 04:30:00` in the format `datetime`, and comes back as the same instant. `rfc1123` is always written in UTC, and so is any layout with a zone name (`MST`). A layout with room for whole hours only (`-07`) gets a time whose offset has minutes, such as `+05:30`, in UTC.
 - **A date alone is a day in the sender's calendar.** The same value goes out as `2026-08-06` in the format `date`.
 - **Of zone names only `UTC` and `GMT` are read.** `EST` or `IST` does not say which offset it means, so such a value fails, unless the layout has the offset beside it.
 - **`null` crosses as `null`,** without a warning, strict or not.
 - A year outside 1 to 9999 fails. It usually means that milliseconds came where the map says seconds.
+- **A year of two digits is read as 1969 to 2068.** A layout such as `060102` or `02/01/06` writes 1950 as `50`, which is read back as 2050, without a warning. For birth dates, agree on a format with four digits.
 
-Formats are validated when the account is saved, not when traffic arrives. A layout must round-trip a whole calendar date. This rejects the two things people actually type, `YYYY-MM-DD` (a strptime/moment.js habit; Go's `Format` treats it as a literal) and `iso8601` (Go reads the `1` as a month, so it formats and parses happily while encoding nothing), along with partial layouts like `2006` or `15:04:05` that would invent a date on the way back, and a 12-hour clock without AM or PM, where the afternoon would come back as the morning. Without this check a typo is accepted at save time and then fails open on **every** request forever.
+Formats are validated when the account is saved, not when traffic arrives. A layout must round-trip a whole calendar date. This rejects the two things people actually type, `YYYY-MM-DD` (a strptime/moment.js habit; Go's `Format` treats it as a literal) and `iso8601` (Go reads the `1` as a month, so it formats and parses happily while encoding nothing), along with partial layouts like `2006` or `15:04:05` that would invent a date on the way back, and a 12-hour clock without AM or PM, where the afternoon would come back as the morning. It also rejects the offset of a sample value (`2006-01-02T15:04:05-05:00`), because Go reads the `05` as the seconds: write `-07:00`, or `Z07:00` where UTC is written `Z`. A `Z` or `+00:00` as plain text is accepted, for values that are always in UTC. Without this check a typo is accepted at save time and then fails open on **every** request forever.
 
 Parse failures at request time **fail open** by default: the value forwards untransformed and the failure surfaces as a warning (`X-Xlate-Warnings` + logs), on the request leg and the return leg alike. Rejecting a whole request over one bad date is the worse default for a pass-through gateway, so failing closed is a per-account switch.
 
@@ -323,9 +325,9 @@ All under `Authorization: Bearer <admin token>`:
 | `GET/PUT/DELETE /api/admin/accounts/{id}` | read / replace / remove |
 | `POST /api/admin/accounts/{id}/rotate` | `{"side":"a\|b","kind":"inbound\|outbound"}` → new token |
 | `POST /api/admin/accounts/{id}/test` | dry run: translated preview (transforms included), nothing forwarded |
-| `POST /api/admin/accounts/{id}/tripwire/reset` | clear counter, lock, and tripped flag |
+| `POST /api/admin/accounts/{id}/tripwire/reset` | clear counter, lock, and tripped flag; the number of `trips` stays |
 | `GET /api/admin/tripwire` | tripwire state for all accounts |
-| `GET /api/admin/logs?account=&limit=` | activity ring, newest first; `size` is how many requests it holds |
+| `GET /api/admin/logs?account=&limit=` | activity ring, newest first; `limit` is 100 unless given and at most 5000, `size` is how many requests the ring holds |
 | `GET /api/admin/stats` | node counters for the dashboard |
 | `GET/POST/DELETE /api/admin/accounts/{id}/discover` | read / open-close / clear field discovery |
 | `GET /healthz` | unauthenticated liveness |
@@ -371,7 +373,7 @@ $ curl -sX POST localhost:8080/api/admin/accounts -H "Authorization: Bearer $TOK
 | `rate_limit_per_min` | integer 0–1 000 000; `0`/omitted means no limit; omitted on `PUT` keeps the stored value |
 | `map` | ≤ 500 pairs; both sides required per row; no duplicate or parent/child paths per side; array rows pair one array with one array (see [Arrays](#arrays)) |
 | `map[].{a,b}` | ≤ 256 chars, ≤ 16 segments, no empty segment, no leading/trailing dot; the only bracket form is one `[]` per path, as in `lines[].sku` (or `[].sku` for a body that is itself an array), with `[]` on both sides of a row or neither |
-| `map[].transform` | `kind` must be `date`; both formats must be a known name, an epoch, or a round-tripping Go layout, with AM or PM if its clock has 12 hours |
+| `map[].transform` | `kind` must be `date`; both formats must be a known name, an epoch, or a round-tripping Go layout, with AM or PM if its clock has 12 hours, and an offset, if any, in a form Go knows (`-07:00`, `-0700`, `Z07:00`) |
 
 ## Field discovery
 
@@ -390,7 +392,7 @@ curl localhost:8080/api/admin/accounts/contoso/discover -H "Authorization: Beare
 {"path": "lineItems[].sku",    "types": ["string"], "count": 1, "mappable": true}
 ```
 
-The response also carries `suggest`, a set of starter mapping rows built from the mappable paths. Shapes appear on the activity log entry too, until the window ends.
+The response also carries `suggest`, a set of starter mapping rows built from the mappable paths. A field that came as a plain value or `null` in one message and as an object or a list in another is offered by what is inside it, because a map cannot take both. Shapes appear on the activity log entry too, until the window ends.
 
 In the console, the account editor has a **Field discovery** card: start or stop the window, see every observed path with its type and how often it arrived, and click **Add pair** to drop one straight into the field map with the other side left blank to fill in. Paths a map cannot address (containers, collapsed identifier maps, arrays themselves, and names that contain a dot) are listed but marked *not mappable*.
 
@@ -423,11 +425,11 @@ xlate -verify-audit /var/log/xlate/trail.jsonl
 # audit chain OK: 13 records, tail 5dc072ac0ffb…
 ```
 
-Extra text after a record, or a field xlate does not write, fails verification too.
+Extra text after a record, a field xlate does not write, or one that is there twice fails verification too.
 
 Restarts extend the chain (the tail is recovered on open), so one file spans process lifetimes. A last line that a crash cut short is removed at the start. Every complete line stays, however damaged: xlate logs which one is not a record, goes on after it, and the trail does not verify any more, which is right. Security-relevant events (`tripwire.*`, `account.*`, `alert.*`, `server.*`, `admin.*`, denials) are on disk (fsynced) before the request moves on, and concurrent ones share an fsync; routine `ingest.ok` records are written without one and rely on the OS.
 
-Events: `server.start/stop/panic`, `account.create/update/delete/rotate/frozen/rejected/discover/discover_reset`, `ingest.ok/denied/blocked/error/rejected/limited`, `tripwire.trip/reset/freeze_failed`, `alert.sent/failed`, `admin.access/denied`. Ingest records carry metadata only (account, direction, method, ip, sizes, applied/warning counts, upstream status). `ingest.error` also covers an answer that arrived and could not be relayed (cut off, over `-max-body`, or not a final status), because the destination may have acted on that request, and a caller that hung up after its request had been forwarded (`kind` is `caller_gone`). `ingest.denied` carries `"reason": "retired_token"` when the token was the one before the last rotation. `account.create` and `account.update` list the methods each side may send and where its traffic goes (`a_target`, `b_target`, scheme and host only), and an update lists the settings it `changed`, by name. So widening a side to DELETE, pointing it at another host or replacing a token shows on the trail itself. **Bodies are never captured** (this traffic routinely carries payment identifiers and PII) and **token values never appear**; rotation logs the slot, not the secret.
+Events: `server.start/stop/panic`, `account.create/update/delete/rotate/frozen/rejected/discover/discover_reset`, `ingest.ok/denied/blocked/error/rejected/limited`, `tripwire.trip/reset/freeze_failed`, `alert.sent/failed`, `admin.access/denied`. Ingest records carry metadata only (account, direction, method, sizes, applied/warning counts, upstream status). Those of a refused request (`ingest.denied`, `ingest.blocked`, `ingest.rejected`, `ingest.limited`) have the `ip` as well; `ingest.ok` and `ingest.error` do not, so the trail does not say where an accepted request came from. `ingest.rejected` also has a `reason`: `blocked` is a GET or DELETE with a parameter that could not be put where the map wants it, the others are under [Strict transforms](#strict-transforms) and [Arrays](#arrays). `ingest.error` also covers an answer that arrived and could not be relayed (cut off, over `-max-body`, or not a final status), because the destination may have acted on that request, a caller that hung up after its request had been forwarded (`kind` is `caller_gone`), and a request that a stop could not wait for any longer (`stopped`). `ingest.denied` carries `"reason": "retired_token"` when the token was the one before the last rotation. `account.create` and `account.update` list the methods each side may send and where its traffic goes (`a_target`, `b_target`, scheme and host only), and an update lists the settings it `changed`, by name. So widening a side to DELETE, pointing it at another host or replacing a token shows on the trail itself. **Bodies are never captured** (this traffic routinely carries payment identifiers and PII) and **token values never appear**; rotation logs the slot, not the secret.
 
 `account.rejected` records a refused admin mutation: method, path, ip, a `reason` (`unknown_field` / `invalid_field` / `bad_request`) and the offending field **names**. Never values — an unknown field is very often a typo'd credential field with a live credential in it (`inbound_tokenn`), and that is exactly what must not reach a log. Names are stripped of control characters and length-bounded so a client-chosen key cannot forge a log line.
 
@@ -444,17 +446,17 @@ Tamper-evidence is not tamper-*proofing*. The chain cannot show that the newest 
 Refused attempts (401s) are counted per account over a sliding `-trip-window`. A request with the inbound token that side had before the last rotation is refused and recorded, but not counted: a partner that has not changed over yet is not guessing. xlate knows that token until it restarts. When the count **exceeds** `-trip-threshold` (default: the 6th failure in 5 minutes), the tripwire fires, once per trip:
 
 1. **Audit**: `tripwire.trip` is written and fsynced *first*; the forensic record exists before anything that can fail or block.
-2. **Alert**: POST to `-alert-webhook` with account, count, window, first/last timestamps, top offending IPs, mode, and action taken. Signed with `X-Xlate-Signature: sha256=<hex HMAC>` over the raw body when `-alert-secret` is set. Delivery is async with one retry; outcomes land on the trail (`alert.sent`/`alert.failed`), and a stop waits up to 15 seconds for one that is on its way.
+2. **Alert**: POST to `-alert-webhook` with account, count, window, first/last timestamps, the IPs that sent most of those refusals, mode, and action taken. Signed with `X-Xlate-Signature: sha256=<hex HMAC>` over the raw body when `-alert-secret` is set. Delivery is async with one retry; outcomes land on the trail (`alert.sent`/`alert.failed`), and a stop waits up to 15 seconds for one that is on its way.
 3. **Containment** per `-trip-mode`:
    - `lock`: ingest answers `429` + `Retry-After` to *everyone*, valid credentials included, until `-trip-lock` expires; then the counter re-arms. The lock is in-memory: a restart clears it.
-   - `freeze`: the account is persisted disabled (`403` until an admin enables it again, which also arms the tripwire again). Survives restart. Stays tripped until then: authentication is checked before the enabled flag, so a bad token still answers `401`, and re-alarming on it would be noise. If the account cannot be saved as disabled, it is locked for `-trip-lock` instead, the alert says so, and the next trip tries again.
+   - `freeze`: the account is persisted disabled (`403` until an admin enables it again, which also arms the tripwire again). Survives restart. Stays tripped until then: authentication is checked before the enabled flag, so a bad token still answers `401`, and re-alarming on it would be noise. While the freeze is being saved, the account answers `429` as in mode `lock`. If the account cannot be saved as disabled, it is locked for `-trip-lock` instead, the alert says so, and the next trip tries again. An account that an admin had already disabled is left as it is: the trip is recorded and the alert says so, but there is no `account.frozen`.
    - `alert`: notify only. Re-arms once the window drains fully, so a later campaign alerts again rather than the account alerting once per process lifetime. Bad tokens that keep coming, however slowly, are one campaign and one alert.
 
-The cumulative trip count (`trip_number` in alerts, `trips` in the admin API) survives a re-arm — an account on its fifth trip is a different conversation from one on its first.
+The cumulative trip count (`trip_number` in alerts, `trips` in the admin API) survives a re-arm and an admin's reset, and ends with the account or the process — an account on its fifth trip is a different conversation from one on its first.
 
-Design notes: the gate sits **in front of** authentication — during an active credential-guessing burst the safe state is closed. The tripping attempt itself still receives `401`; everything after answers `429`. Only 401s feed the counter (a disabled account hammered with 403s can't succeed differently, and counting them would re-alarm forever). Trigger counting is per-account, not per-IP, so rotating sources doesn't evade it; per-IP tallies ride along in the alert for attribution. One shared NAT can't false-trip an account — legitimate users don't generate 401 floods.
+Design notes: the gate sits **in front of** authentication — during an active credential-guessing burst the safe state is closed. The tripping attempt itself still receives `401`; everything after answers `429`, a request that was already past the gate included. Only 401s feed the counter (a disabled account hammered with 403s can't succeed differently, and counting them would re-alarm forever). Trigger counting is per-account, not per-IP, so rotating sources doesn't evade it; per-IP tallies ride along in the alert for attribution. One shared NAT can't false-trip an account — legitimate users don't generate 401 floods.
 
-**Retention.** Both dimensions of tripwire state are bounded, because both are sized by attacker traffic: at most `-trip-threshold`+1 timestamps per account (only the newest can change the verdict) and at most 1024 distinct source IPs (past that, known addresses keep counting and new ones are ignored — the tally is forensic colour for the alert's top-5, not a trigger). `count` therefore saturates at threshold+1. Without these caps a sustained `401` flood grew the state without limit and made every refused attempt re-scan it, which is quadratic work under exactly the attack the tripwire exists to detect.
+**Retention.** Tripwire state is bounded, because it is sized by attacker traffic: at most `-trip-threshold`+1 refusals per account, each with its time and address (only the newest can change the verdict). `count` therefore saturates at threshold+1, and `top_ips` in an alert are the five busiest addresses among exactly the refusals it counts. Without the cap a sustained `401` flood grew the state without limit and made every refused attempt re-scan it, which is quadratic work under exactly the attack the tripwire exists to detect.
 
 Admin: `GET /api/admin/tripwire` (state for every account), `POST /api/admin/accounts/{id}/tripwire/reset`. The console badges LOCKED/TRIPPED/FROZEN accounts and offers reset in the editor.
 
@@ -520,13 +522,13 @@ Three consequences worth knowing before you deploy:
 **[DEPLOYMENT.md](DEPLOYMENT.md)** is the full guide, from an empty server to upgrades and restores. In short, with Docker:
 
 ```sh
-docker build -t xlate:0.5.3 .
+docker build -t xlate:0.5.4 .
 (umask 077; printf 'XLATE_ADMIN_TOKEN=%s\nXLATE_ALERT_SECRET=%s\n' \
   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > xlate.env)
 docker run -d --name xlate --restart unless-stopped --stop-timeout 330 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8080:8080 --env-file xlate.env \
-  -v xlate-data:/var/lib/xlate xlate:0.5.3
+  -v xlate-data:/var/lib/xlate xlate:0.5.4
 ```
 
 `xlate.env` is where you read the token you sign in with. xlate never prints a token you set. The port is on loopback only, so put TLS in front of it.
@@ -541,7 +543,7 @@ Either way:
 - **Terminate TLS**, with `-tls-cert`/`-tls-key` or a proxy. TLS 1.2 is the pinned floor when serving directly. The certificate is read once, at start, so restart xlate after a renewal.
 - **Back up the state file.** It is the whole deployment, credentials included, and it is `0600` for that reason.
 - **Ship the audit trail off-host.** Line-oriented JSONL; any log shipper works.
-- `SIGTERM` drains in-flight requests, writes `server.stop`, and closes the trail cleanly. The drain window is sized to the largest configured account timeout plus 5s (20s with only default-timeout accounts, up to 305s if an account uses the 300s maximum), and an alert on its way gets up to 15s more. Give the supervisor at least that long before it escalates to SIGKILL. The shipped unit gives 330s.
+- `SIGTERM` drains in-flight requests, writes `server.stop`, and closes the trail cleanly. The drain window is sized to the largest configured account timeout plus 5s (20s with only default-timeout accounts, up to 305s if an account uses the 300s maximum), and an alert on its way gets up to 15s more. A request that takes longer than the window, because its body was slow or its account's timeout was lowered meanwhile, is cut: its caller gets a `502`, the trail an `ingest.error` with `"kind": "stopped"`, and the destination may have acted on it. That takes up to 5s. Give the supervisor at least that long before it escalates to SIGKILL. The shipped unit gives 330s.
 
 ## Durability
 
@@ -566,7 +568,7 @@ One process, three parts. The **data plane** (`/t/{account}/{a2b|b2a}`) runs eve
 - **Fail open on a bad value, closed on request.** A date that cannot be converted is forwarded untouched with a warning, because rejecting a whole request over one field is the worse default for a pass-through gateway. An account that cannot tolerate a value in the wrong representation turns on [strict transforms](#strict-transforms).
 - **Refusals are durable, so they cost an fsync.** Denials and blocks reach disk before the request moves on. Concurrent callers share fsyncs, but a lone refused request still waits about 1.4 ms, and a flood of them is limited by disk speed. Put a rate limiter in front: the tripwire is an anomaly detector, not a limiter.
 - **The tripwire closes the account, not the source.** Failures are counted per account, so rotating source addresses does not evade it, and the gate sits in front of authentication. In `lock` mode valid credentials are refused as well until the lock expires, so anyone who knows an account ID can lock that integration out by sending bad tokens. `alert` mode notifies without containing.
-- **Isolation is by leaf field.** An object emptied by a move stays in place, because silently pruning containers is more surprising than an empty object, so a parent name can still cross. Unmapped fields pass through unless **drop unmapped** is set.
+- **Isolation is by leaf field.** An object emptied by a move stays in place, because silently pruning containers is more surprising than an empty object, so a parent name can still cross. (Only a list that goes out bare takes its emptied parents along, see [Top-level arrays](#top-level-arrays).) Unmapped fields pass through unless **drop unmapped** is set.
 - **Standard library only, flat `package main`.** There is no third-party code to audit or patch, and the result is one static binary. The price is that what a library would supply, such as OIDC sign-in or a database backend, is out of scope.
 - **Redirects are returned, never followed.** Credentials and the alert signature never reach a `Location` target. The caller sees the `3xx`.
 
@@ -606,7 +608,7 @@ make build
 
 CI runs all of `make check`, `make lint` and `make vuln`, and prints the coverage.
 
-Five suites, all in `package main`:
+Six suites, all in `package main`:
 
 - **Unit** (`translate_test.go`, `feature_test.go`, `query_test.go`, `array_test.go`, `array_root_test.go`, `trail_test.go`, `tripwire_test.go`, `persist_test.go`, `lock_test.go`): the pure engine, array addressing, transforms, audit chain, tripwire and state file.
 - **Validation** (`validate_test.go`, `api_test.go`, `methods_test.go`, `forward_test.go`, `array_api_test.go`, `array_root_api_test.go`): every field rule, and the whole REST surface driven in-process through `httptest`, with destinations that break off, answer nonsense or vanish.

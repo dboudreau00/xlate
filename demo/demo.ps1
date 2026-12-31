@@ -68,10 +68,12 @@ $up = Start-Process -FilePath (Join-Path $work "upstream.exe") `
   -RedirectStandardError  (Join-Path $work "upstream.err")
 $up.Id | Set-Content (Join-Path $work "upstream.pid")
 
+# Start-Process puts the list together without quotes, and the scratch directory
+# is under the user's name, which may have a space.
 $xl = Start-Process -FilePath (Join-Path $work "xlate.exe") `
   -ArgumentList @("-listen","127.0.0.1:$Port",
-                  "-state",(Join-Path $work "state.json"),
-                  "-audit",(Join-Path $work "trail.jsonl"),
+                  "-state","`"$(Join-Path $work "state.json")`"",
+                  "-audit","`"$(Join-Path $work "trail.jsonl")`"",
                   "-admin-token",$tok) `
   -PassThru -WindowStyle Hidden `
   -RedirectStandardOutput (Join-Path $work "xlate.out") `
@@ -155,7 +157,7 @@ Write-Host "    northwind  refused attempts, a tripwire that fired" -ForegroundC
 Write-Host "    Activity   one row per request, metadata only" -ForegroundColor DarkGray
 Write-Host ""
 Write-Host "  Verify the audit chain:" -ForegroundColor DarkGray
-Write-Host "    $work\xlate.exe -verify-audit $work\trail.jsonl" -ForegroundColor DarkGray
+Write-Host "    & `"$work\xlate.exe`" -verify-audit `"$work\trail.jsonl`"" -ForegroundColor DarkGray
 Write-Host "  Stop:" -ForegroundColor DarkGray
 Write-Host "    ./demo/stop.ps1" -ForegroundColor DarkGray
 Write-Host ""

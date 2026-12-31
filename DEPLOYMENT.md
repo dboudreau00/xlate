@@ -83,14 +83,14 @@ Put later changes to the flags in a drop-in, not in the unit file, so an upgrade
 Build the image, write both secrets, and keep the command that starts the container in a file. Later steps add to that command, and an upgrade changes only the tag in it:
 
 ```sh
-docker build -t xlate:0.5.3 .
+docker build -t xlate:0.5.4 .
 (umask 077; printf 'XLATE_ADMIN_TOKEN=%s\nXLATE_ALERT_SECRET=%s\n' \
   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > xlate.env)
 cat > run-xlate.sh <<'EOF'
 docker run -d --name xlate --restart unless-stopped --stop-timeout 330 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8080:8080 --env-file xlate.env \
-  -v xlate-data:/var/lib/xlate xlate:0.5.3
+  -v xlate-data:/var/lib/xlate xlate:0.5.4
 EOF
 sh run-xlate.sh
 ```
@@ -107,7 +107,7 @@ What each part is for:
 To add a flag, repeat the default ones. Anything after the image name replaces them all:
 
 ```text
-... xlate:0.5.3 -listen :8080 -state /var/lib/xlate/state.json \
+... xlate:0.5.4 -listen :8080 -state /var/lib/xlate/state.json \
   -audit /var/lib/xlate/trail.jsonl -trust-proxy
 ```
 
@@ -128,8 +128,8 @@ sudo journalctl -u xlate --no-pager -o cat | tail -n 6
 ```
 
 ```text
-{"accounts":0,"ok":true,"uptime_sec":4,"version":"0.5.3"}
-2026/12/24 18:06:50 xlate 0.5.3 listening on 127.0.0.1:8080
+{"accounts":0,"ok":true,"uptime_sec":4,"version":"0.5.4"}
+2026/12/24 18:06:50 xlate 0.5.4 listening on 127.0.0.1:8080
 2026/12/24 18:06:50 admin ui: http://127.0.0.1:8080/admin/
 2026/12/24 18:06:50 state: /var/lib/xlate/state.json (0 accounts)
 2026/12/24 18:06:50 audit: /var/log/xlate/trail.jsonl (verify anytime: xlate -verify-audit /var/log/xlate/trail.jsonl)
@@ -565,7 +565,7 @@ With Docker the archive is made inside the volume and then moved out of it:
 ```sh
 A=trail-$(date +%F-%H%M%S).audit.jsonl
 docker stop xlate
-docker run --rm -v xlate-data:/var/lib/xlate xlate:0.5.3 -verify-audit /var/lib/xlate/trail.jsonl
+docker run --rm -v xlate-data:/var/lib/xlate xlate:0.5.4 -verify-audit /var/lib/xlate/trail.jsonl
 docker run --rm -v xlate-data:/data alpine mv -n /data/trail.jsonl "/data/$A"
 docker start xlate
 docker cp "xlate:/var/lib/xlate/$A" . && docker run --rm -v xlate-data:/data alpine rm "/data/$A"
@@ -678,7 +678,7 @@ Ask for the `code` in the response body, then find the request under **Activity*
 | `upstream_failed` (502) | no answer came from the destination | the **Activity** row has the reason: DNS, timeout, refused connection. After a timeout or a broken connection **the destination may have acted**, so check there before anyone retries without an `Idempotency-Key` |
 | `upstream_failed` (502), with `certificate signed by unknown authority` under **Activity** | the destination's certificate is self-signed or from a private authority | install its root certificate and restart, see [step 6](#a-destination-with-its-own-certificate-authority) |
 | `upstream_read`, `upstream_oversize`, `upstream_invalid` (502) | it answered, but the answer broke off, was over `-max-body`, or did not fit the map | **the destination may have acted.** Check there before anyone retries |
-| `upstream_invalid` with another status, 400 or above | the destination refused the request. The status is its own, and its answer is withheld because it does not fit the map | ask the destination what it objects to |
+| the same three with another status, 400 or above | the destination refused the request. The status is its own, and its answer is withheld because it broke off, was too long or does not fit the map | ask the destination what it objects to |
 | an HTML page, not JSON | nginx answered, not xlate: a rate limit, a body over `client_max_body_size`, or xlate is down | look in the nginx access log |
 
 ### Someone keeps locking an account

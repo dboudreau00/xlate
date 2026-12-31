@@ -34,6 +34,33 @@ func runOnce(t *testing.T, env []string, args ...string) string {
 	return string(out)
 }
 
+// A word that is no flag ended the flags. What came after it was dropped, and
+// xlate ran without the state file, the trail and the token it had been given.
+func TestWhatIsNotReadIsRefused(t *testing.T) {
+	binary(t) // built from this directory
+	dir := t.TempDir()
+	t.Chdir(dir) // where the default files would go
+	state := filepath.Join(dir, "s.json")
+	for _, c := range []struct {
+		want string
+		args []string
+	}{
+		{"argument 4 is not a flag", []string{"-listen", "127.0.0.1:0", "-trust-proxy", "true", "-state", state}},
+		{"argument 5 is not a flag", []string{"-state", state, "-alert-secret", "half-of", "a-secret", "-listen", "127.0.0.1:0"}},
+		{"argument 3 is not a flag", []string{"-verify-audit", filepath.Join(dir, "a.jsonl"), "a-secret"}},
+		// What `-verify-audit "$FILE"` is with no FILE.
+		{"-verify-audit needs the path", []string{"-listen", "127.0.0.1:0", "-state", state, "-verify-audit", ""}},
+	} {
+		out := runOnce(t, []string{"XLATE_ADMIN_TOKEN=" + adminTok}, c.args...)
+		if !strings.Contains(out, c.want) || strings.Contains(out, "a-secret") {
+			t.Errorf("%v: %s", c.args, out)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*")); len(left) != 0 {
+		t.Errorf("a start that was refused left files: %v", left)
+	}
+}
+
 func TestMisconfiguredFirstStartIsRefused(t *testing.T) {
 	env := exampleEnv(t)
 	dir := t.TempDir()
@@ -72,6 +99,35 @@ func TestMisconfiguredFirstStartIsRefused(t *testing.T) {
 	// record each time.
 	if _, err := os.Stat(filepath.Join(dir, "t.jsonl")); !os.IsNotExist(err) {
 		t.Errorf("a refused start touched the audit trail (stat: %v)", err)
+	}
+}
+
+// Alerts nobody can check are better than none, so it starts, and says so.
+func TestAnUnsignedWebhookIsWarnedAbout(t *testing.T) {
+	t.Setenv("XLATE_ALERT_SECRET", "")
+	hook := []string{"-alert-webhook", "https://ops.example/hook"}
+	if in := start(t, hook...); !strings.Contains(in.log.String(), "WARNING: alert webhook is unsigned") {
+		t.Errorf("no warning:\n%s", in.log.String())
+	}
+	if in := start(t, append(hook, "-alert-secret", "test-alert-secret-0001")...); strings.Contains(in.log.String(), "unsigned") {
+		t.Errorf("a warning with a secret set:\n%s", in.log.String())
+	}
+}
+
+// Where egress needs a proxy, a gateway that ignores it delivers nothing.
+func TestForwardsGoThroughTheConfiguredProxy(t *testing.T) {
+	proxy := newUpstream()
+	defer proxy.Close()
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	in := start(t)
+	// The name resolves nowhere, so an answer can only have come from the proxy.
+	acct := mkAccount(t, in, map[string]any{"id": "x", "b": map[string]any{"target_url": "http://dest.invalid/hook"},
+		"map": []map[string]any{{"a": "id", "b": "ref"}}})
+	st, _, b := do(t, "POST", in.base+"/t/x/a2b", inboundToken(acct, "a"), map[string]any{"id": "1"}, nil)
+	got, hdr, _ := proxy.got()
+	if st != 200 || got["ref"] != "1" || !strings.HasPrefix(hdr.Get("User-Agent"), "xlate/") {
+		t.Errorf("got %d %s, the proxy saw %v %v", st, b, got, hdr)
 	}
 }
 
@@ -193,7 +249,7 @@ func TestAStopFinishesWhatIsUnderWay(t *testing.T) {
 			t.Errorf("verify: %s", out)
 		}
 	}
-	arrived := make(chan struct{})
+	arrived := make(chan struct{}, 1)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		arrived <- struct{}{}
@@ -204,7 +260,7 @@ func TestAStopFinishesWhatIsUnderWay(t *testing.T) {
 
 	t.Run("a request", func(t *testing.T) {
 		in := start(t)
-		acct := mkAccount(t, in, map[string]any{"id": "slow", "b": map[string]any{"target_url": slow.URL}})
+		acct := mkAccount(t, in, map[string]any{"id": "slow", "timeout_sec": 240, "b": map[string]any{"target_url": slow.URL}})
 		answer := make(chan string, 1)
 		go func() {
 			defer close(answer) // do gives up when the connection breaks
@@ -215,6 +271,42 @@ func TestAStopFinishesWhatIsUnderWay(t *testing.T) {
 		stopped(t, in, `"event":"ingest.ok"`)
 		if got := <-answer; got != `200 {"late":true}` {
 			t.Errorf("the request under way got %s", got)
+		}
+		if !strings.Contains(in.log.String(), "draining up to 4m5s") {
+			t.Errorf("the slowest account may take 240 seconds:\n%s", in.log.String())
+		}
+	})
+	t.Run("a request that takes too long", func(t *testing.T) {
+		stuck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			arrived <- struct{}{}
+			<-r.Context().Done()
+		}))
+		defer stuck.Close()
+		in := start(t)
+		acct := mkAccount(t, in, map[string]any{"id": "x", "timeout_sec": 60, "b": map[string]any{"target_url": stuck.URL}})
+		answer := make(chan string, 1)
+		go func() {
+			defer close(answer)
+			st, _, b := do(t, "POST", in.base+"/t/x/a2b", inboundToken(acct, "a"), `{}`, nil)
+			answer <- itoa(st) + " " + string(b)
+		}()
+		<-arrived
+		// It has 60 seconds. The stop knows only of the 15 every account has now.
+		if st, _, b := do(t, "DELETE", in.base+"/api/admin/accounts/x", adminTok, nil, nil); st != 204 {
+			t.Fatalf("delete: %d %s", st, b)
+		}
+		go func() { // whoever is impatient sends the signal again
+			time.Sleep(2 * time.Second)
+			_ = in.cmd.Process.Signal(syscall.SIGTERM)
+		}()
+		begin := time.Now()
+		stopped(t, in, `"kind":"stopped"`)
+		if took := time.Since(begin); took < 20*time.Second || took > 25*time.Second {
+			t.Errorf("the stop took %s, want the window of 20s and a moment", took)
+		}
+		if got := <-answer; !strings.HasPrefix(got, "502 ") {
+			t.Errorf("the request that was cut got %s", got)
 		}
 	})
 	t.Run("an alert, and denials that were held back", func(t *testing.T) {

@@ -827,3 +827,21 @@ func TestAPILogsQueryValidation(t *testing.T) {
 		}
 	}
 }
+
+// A limit over the largest gave the default of 100 rows, as if there were no more.
+func TestAPILogsLimit(t *testing.T) {
+	ts := newAPI(t, func(s *Server) {
+		s.logs = NewRing(maxLogRows + 1000)
+		for range maxLogRows + 1000 {
+			s.logs.Add(LogEntry{Account: "x"})
+		}
+	})
+	for limit, want := range map[string]int{
+		"": 100, "0": 100, "-7": 100, "abc": 100, "7": 7, "5000": 5000, "5001": 5000, "99999999999999999999": 5000,
+	} {
+		r := admin(t, ts, "GET", "/api/admin/logs?limit="+limit, nil).json(t)
+		if n := len(r["entries"].([]any)); n != want {
+			t.Errorf("limit=%s: %d rows, want %d", limit, n, want)
+		}
+	}
+}

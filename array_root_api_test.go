@@ -241,6 +241,26 @@ func TestTopLevelArrayWrapAndUnwrap(t *testing.T) {
 	})
 }
 
+// B did the work and answered in the shape it was asked in, and A got a 502 every
+// time: a reason to send the same write again.
+func TestAListInADeeperEnvelopeComesBackBare(t *testing.T) {
+	ts := newAPI(t)
+	a, b := newMtPartner(t), newMtPartner(t)
+	mustCreate(t, ts, rootDoc("deep", a, b, []map[string]any{{"a": "[].sku", "b": "result.items[].code"}}, map[string]any{"strict_transforms": true}))
+	b.answer(200, "application/json", `{"result":{"items":[{"code":"s1"}]}}`)
+	r := call(t, ts, "POST", "/t/deep/a2b", mtAIn, `[{"sku":"s1"}]`)
+	mtSameJSON(t, b.take(t).body, `{"result":{"items":[{"code":"s1"}]}}`)
+	if r.status != 200 || string(r.body) != `[{"sku":"s1"}]` || r.hdr.Get("X-Xlate-Warnings") != "" {
+		t.Errorf("got %d %s", r.status, r.body)
+	}
+	a.answer(200, "application/json", `[]`)
+	r = call(t, ts, "POST", "/t/deep/b2a", mtBIn, `{"result":{"items":[{"code":"s2"}]}}`)
+	if r.status != 200 {
+		t.Fatalf("b2a: %d %s", r.status, r.body)
+	}
+	mtSameJSON(t, a.take(t).body, `[{"sku":"s2"}]`)
+}
+
 // ---------------------------------------------------------------------------
 // Opt-in: nothing changes without a row that addresses the top level
 

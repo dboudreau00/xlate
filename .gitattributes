@@ -5,3 +5,5 @@
 Makefile text eol=lf
 Dockerfile text eol=lf
 *.service text eol=lf
+# gofmt writes LF, so with CRLF it would list every file as unformatted.
+*.go text eol=lf

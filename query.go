@@ -224,13 +224,24 @@ func unmappedParams(left map[string]any) error {
 // one called have. Many fold letter case. PHP also drops spaces in front, reads
 // a dot, a space or a bracket as an underscore and stops at a NUL, so there
 // "tenant.id" replaces "tenant_id", "tenant_id[]" turns it into a list, and a
-// plain "scope" throws away a fixed "scope[tenant]". Only letters and digits are
-// compared, which covers those and frameworks that take "tenant-id" for
-// "tenantId".
+// plain "scope" throws away a fixed "scope[tenant]", as "scope[tenant][x]" does
+// one level down. Only letters and digits are compared, which covers those and
+// frameworks that take "tenant-id" for "tenantId".
 func sameParam(name, have string) bool {
-	base, _, _ := strings.Cut(name, "[")
-	haveBase, _, _ := strings.Cut(have, "[")
-	return paramKey(name) == paramKey(have) || paramKey(base) == paramKey(have) || paramKey(name) == paramKey(haveBase)
+	return holds(name, have) || holds(have, name)
+}
+
+// holds reports whether outer is inner, or a list or object that inner is an
+// entry of, at any depth: inner cut at one of its brackets. The closing ones
+// count too, because PHP ignores what follows them and reads "a[b]x" as "a[b]".
+func holds(outer, inner string) bool {
+	key := paramKey(outer)
+	for i, c := range inner {
+		if (c == '[' || c == ']') && paramKey(inner[:i]) == key {
+			return true
+		}
+	}
+	return paramKey(inner) == key
 }
 
 func paramKey(name string) string {

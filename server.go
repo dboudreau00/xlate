@@ -20,7 +20,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 type Server struct {
@@ -159,7 +158,7 @@ func (s *Server) routes() http.Handler {
 		jsonErrorCode(w, http.StatusNotFound, "not_found", "no such route")
 	})
 
-	return s.recovered(timedWrites(mux))
+	return s.recovered(timedWrites(s.readToTheEnd(mux)))
 }
 
 const (
@@ -194,6 +193,23 @@ func timedWrites(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		armWrite(w)
 		next.ServeHTTP(w, r)
+	})
+}
+
+// readToTheEnd takes in what a handler has left of a request body, because most
+// refusals (a wrong token, a locked account) are given before it is read. When the
+// connection is to close after the answer, which HTTP/1.0 and "Connection: close"
+// ask for, the system resets it over the unread bytes, and many callers see that
+// in place of the answer. On a connection that stays open net/http reads on by
+// itself. ReadTimeout bounds how long it may take.
+func (s *Server) readToTheEnd(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		// A body that is too long is not worth the wait, and a caller that asked
+		// first (Expect: 100-continue) has not sent any.
+		if r.Close && r.ContentLength != 0 && r.ContentLength <= s.maxBody && r.Header.Get("Expect") == "" {
+			_, _ = io.CopyN(io.Discard, r.Body, s.maxBody)
+		}
 	})
 }
 
@@ -363,7 +379,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// endpoint answers 429 to every caller, valid credentials included.
 	// That is the point of a lockout — during an active credential-
 	// guessing burst the safe state is closed.
-	if locked, rem := s.trip.Gate(id); locked {
+	shut := func() bool {
+		locked, rem := s.trip.Gate(id)
+		if !locked {
+			return false
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(int(rem.Seconds())+1))
 		entry.Status = http.StatusTooManyRequests
 		entry.Err = "tripwire locked"
@@ -371,18 +391,20 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			"account": id, "dir": dirStr, "method": method, "ip": ip, "unlock_in_sec": int(rem.Seconds()) + 1,
 		})
 		jsonErrorCode(w, http.StatusTooManyRequests, "account_locked", "account temporarily locked")
+		return true
+	}
+	if shut() {
 		return
 	}
 
-	if from.InboundToken == "" || !tokenEqual(bearerFrom(r), from.InboundToken) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="xlate"`)
-		fail(http.StatusUnauthorized, "auth_invalid", "invalid token")
-		detail := map[string]any{"account": id, "dir": dirStr, "method": method, "ip": ip}
+	valid := from.InboundToken != "" && tokenEqual(bearerFrom(r), from.InboundToken)
+	detail := map[string]any{"account": id, "dir": dirStr, "method": method, "ip": ip}
+	var trip *TripInfo
+	if !valid {
 		side := "a"
 		if dir == BtoA {
 			side = "b"
 		}
-		var trip *TripInfo
 		if s.store.Retired(id, side, bearerFrom(r)) {
 			// The token from before the last rotation. A partner that has not
 			// changed over yet is not guessing, and counting it would lock the
@@ -391,9 +413,19 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		} else if trip = s.trip.RecordDenied(id, ip); !s.store.Has(id) {
 			// Deleted meanwhile: an account made later under the same id must
 			// not begin with somebody else's refusals.
-			s.trip.Reset(id)
+			s.trip.Forget(id)
 			trip = nil
 		}
+	}
+	// Asked again, because the account may have been locked since the first time.
+	// Of many guesses that arrive together all are past the gate at once, and the
+	// answers would say which of them was right. The one that trips gets its 401.
+	if trip == nil && shut() {
+		return
+	}
+	if !valid {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="xlate"`)
+		fail(http.StatusUnauthorized, "auth_invalid", "invalid token")
 		// Counted first, written second. The write waits for the disk, and every
 		// guess that arrived in the meantime used to get past the gate.
 		s.auditEmit("account:"+id, "ingest.denied", detail)
@@ -420,11 +452,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		entry.Status = http.StatusTooManyRequests
 		entry.Err = "rate limited"
 		entry.RateLimited = true
-		if refusal.Report {
-			s.auditEmit("account:"+id, "ingest.limited", map[string]any{
-				"account": id, "dir": dirStr, "method": method, "ip": ip,
-				"limit_per_min": acct.RateLimitPerMin, "refused": refusal.Suppressed,
-			})
+		if refusal.Report && !s.auditEmit("account:"+id, "ingest.limited", map[string]any{
+			"account": id, "dir": dirStr, "method": method, "ip": ip,
+			"limit_per_min": acct.RateLimitPerMin, "refused": refusal.Suppressed,
+		}) {
+			s.limiter.Unreported(id, dir, refusal.Suppressed)
 		}
 		jsonErrorCode(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
 		return
@@ -453,6 +485,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// and the destination may each take longer than writeTimeout.
 	disarmWrite(w)
 	free, ok := s.work.take(r.Context(), len(body))
+	if !ok && stopping(r) {
+		// Not sent, and the caller is still there: a 400 would tell it that
+		// something is wrong with the request.
+		s.hungUp(w, r, &entry, id, dirStr, method)
+		return
+	}
 	if !ok {
 		entry.Status, entry.Err = statusHungUp, "the caller hung up"
 		jsonErrorCode(w, http.StatusBadRequest, "bad_body", "could not read body")
@@ -648,7 +686,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	free()
 	resp, err := s.client.Do(req)
 	if err != nil && r.Context().Err() != nil {
-		s.hungUp(w, &entry, id, dirStr, method)
+		s.hungUp(w, r, &entry, id, dirStr, method)
 		return
 	}
 	if err != nil {
@@ -669,8 +707,22 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	entry.Upstream = resp.StatusCode
 	// From here on the destination has the request and may have acted on it, so
 	// an answer that cannot be relayed still leaves a record.
+	//
+	// The caller gets a 502 for it, unless the destination refused the request.
+	// That refusal keeps its status and its Retry-After: as a 502 it would look
+	// like a failure worth trying again.
+	withheld := func() int {
+		if resp.StatusCode < 400 {
+			return http.StatusBadGateway
+		}
+		if ra := resp.Header.Get("Retry-After"); ra != "" {
+			w.Header().Set("Retry-After", ra)
+		}
+		return resp.StatusCode
+	}
 	unusable := func(kind, code, msg string) {
-		fail(http.StatusBadGateway, code, msg)
+		fail(withheld(), code, msg)
+		entry.Err = msg // a 4xx has none by itself, and would look relayed
 		s.auditEmit("account:"+id, "ingest.error", map[string]any{
 			"account": id, "dir": dirStr, "method": method, "kind": kind, "upstream": resp.StatusCode,
 		})
@@ -684,7 +736,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, s.maxBody+1))
 	if err != nil && r.Context().Err() != nil {
-		s.hungUp(w, &entry, id, dirStr, method)
+		s.hungUp(w, r, &entry, id, dirStr, method)
 		return
 	}
 	if err != nil {
@@ -701,16 +753,9 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// destination has already acted on the request, so this cannot undo it. It
 	// keeps a value in the wrong representation, or the destination's own field
 	// names, from reaching the caller, who is told that the answer was unusable
-	// and nothing about it. An answer that itself refuses the request keeps its
-	// status: as a 502 it would look like a failure worth trying again.
+	// and nothing about it.
 	refuse := func(reason string, fields []string, why string) {
-		status := http.StatusBadGateway
-		if resp.StatusCode >= 400 {
-			status = resp.StatusCode
-			if ra := resp.Header.Get("Retry-After"); ra != "" {
-				w.Header().Set("Retry-After", ra)
-			}
-		}
+		status := withheld()
 		entry.Status, entry.Err = status, why
 		detail := map[string]any{
 			"account": id, "dir": dirStr, "method": method, "ip": ip, "reason": reason, "upstream": resp.StatusCode,
@@ -745,20 +790,20 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	outResp := respBody
 	rooted := addressesRoot(acct.Map, dir.Reverse())
 	// A byte order mark is not part of the document, and the decoder refuses it.
-	doc := bytes.TrimPrefix(respBody, utf8BOM)
+	doc := trimMarks(respBody)
 	// Compressed in a way net/http did not ask for and does not undo, a body
 	// cannot be told apart from a document, let alone read. The label alone does
 	// not say so: some servers put the character set there, or "none". Text is
 	// not compressed, and what is compressed is not text.
 	encoding := resp.Header.Get("Content-Encoding")
-	unread := encoding != "" && !strings.EqualFold(encoding, "identity") && !utf8.Valid(respBody)
+	unread := encoding != "" && !strings.EqualFold(encoding, "identity") && notText(respBody)
 	if unread {
 		w.Header().Set("Content-Encoding", encoding)
 	}
-	if first := leadingByte(doc); !unread && (first == '{' || (rooted && first == '[')) {
+	if first := openingByte(doc); !unread && (first == '{' || (rooted && first == '[')) {
 		free, ok := s.work.take(r.Context(), len(doc))
 		if !ok {
-			s.hungUp(w, &entry, id, dirStr, method)
+			s.hungUp(w, r, &entry, id, dirStr, method)
 			return
 		}
 		defer free()
@@ -827,14 +872,22 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 // wait for the answer. It is the number nginx uses for it.
 const statusHungUp = 499
 
-// hungUp records a forward that ended because its caller went away. The
-// destination has the request and may have acted on it. It is not at fault, so
-// this must not count as one of its failures. What is written reaches only a
-// caller that closed its sending side and still listens.
-func (s *Server) hungUp(w http.ResponseWriter, entry *LogEntry, id, dir, method string) {
+// stopping reports whether the request was cut by a stop, and not by its caller.
+func stopping(r *http.Request) bool { return errors.Is(context.Cause(r.Context()), errStopping) }
+
+// hungUp records a forward that ended because its caller went away, or because a
+// stop could not wait for it any longer. The destination may have the request and
+// may have acted on it. It is not at fault, so this must not count as one of its
+// failures. What is written reaches a caller that was cut, and one that closed
+// its sending side and still listens.
+func (s *Server) hungUp(w http.ResponseWriter, r *http.Request, entry *LogEntry, id, dir, method string) {
+	kind := "caller_gone"
 	entry.Status, entry.Err = statusHungUp, "the caller hung up"
+	if stopping(r) {
+		kind, entry.Err = "stopped", "cut by a stop"
+	}
 	s.auditEmit("account:"+id, "ingest.error", map[string]any{
-		"account": id, "dir": dir, "method": method, "kind": "caller_gone",
+		"account": id, "dir": dir, "method": method, "kind": kind,
 	})
 	jsonErrorCode(w, http.StatusBadGateway, "upstream_failed", "upstream request failed")
 }
@@ -858,7 +911,7 @@ func (s *Server) onTrip(info *TripInfo) {
 	if action == "freeze" {
 		// Only the flag is written. The request's copy of the account
 		// predates its own fsyncs and any admin rotate or edit since.
-		if err := s.store.SetEnabled(info.Account, false); err != nil {
+		if changed, err := s.store.SetEnabled(info.Account, false); err != nil {
 			// The account has to be closed all the same, and whoever gets the
 			// alert must not be told that it is frozen.
 			s.trip.Lock(info.Account)
@@ -866,7 +919,13 @@ func (s *Server) onTrip(info *TripInfo) {
 			log.Printf("tripwire freeze failed for %s, locked instead: %v", info.Account, err)
 			s.auditEmit("system", "tripwire.freeze_failed", map[string]any{"account": info.Account, "err": err.Error()})
 		} else {
-			s.auditEmit("system", "account.frozen", map[string]any{"account": info.Account, "by": "tripwire"})
+			s.trip.Frozen(info.Account, info.Trips)
+			if changed {
+				s.auditEmit("system", "account.frozen", map[string]any{"account": info.Account, "by": "tripwire"})
+			} else {
+				// An admin had closed it, or an earlier trip.
+				taken = "account was already disabled"
+			}
 		}
 	}
 	s.alerter.Send(map[string]any{
@@ -930,7 +989,7 @@ func (s *Server) handleTripwireReset(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "account not found")
 		return
 	}
-	s.trip.Reset(id)
+	s.trip.Rearm(id)
 	s.auditEmit("admin", "tripwire.reset", map[string]any{"account": id})
 	writeJSON(w, http.StatusOK, map[string]any{"account": id, "tripwire": s.trip.Status(id)})
 }
@@ -987,7 +1046,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	s.trip.Reset(id)
+	s.trip.Forget(id)
 	s.limiter.Forget(id)
 	s.forgetShapes(id)
 	s.stats.Forget(id)
@@ -1213,12 +1272,14 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// maxLogRows is the most rows of the activity log in one answer.
+const maxLogRows = 5000
+
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	limit := 100
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 5000 {
-			limit = n
-		}
+	// Too large a number is still a number: Atoi returns the largest there is.
+	if n, _ := strconv.Atoi(r.URL.Query().Get("limit")); n > 0 {
+		limit = min(n, maxLogRows)
 	}
 	s.forgetExpiredShapes()
 	entries := s.logs.List(r.URL.Query().Get("account"), limit)
@@ -1351,6 +1412,27 @@ func (s *Server) endDenied(now time.Time) map[string]int {
 	return held
 }
 
+// holdDenied counts denials whose record could not be written as held back, so
+// that a later one accounts for them.
+func (s *Server) holdDenied(held map[string]int) {
+	s.adminDeniedMu.Lock()
+	defer s.adminDeniedMu.Unlock()
+	for ip, n := range held {
+		d := s.adminDenied[ip]
+		if d == nil && len(s.adminDenied) >= maxAdminSeen {
+			ip = manyAddresses
+			d = s.adminDenied[ip]
+		}
+		if d == nil {
+			// Its window is a new one: a disk that is full is not asked again for
+			// every request.
+			d = &deniedWindow{until: time.Now().Add(adminDeniedWindow)}
+			s.adminDenied[ip] = d
+		}
+		d.held += n
+	}
+}
+
 // recordHeld writes down denials whose address has gone quiet since, in one
 // record however many addresses there are.
 func (s *Server) recordHeld(held map[string]int) {
@@ -1361,7 +1443,9 @@ func (s *Server) recordHeld(held map[string]int) {
 	for _, n := range held {
 		total += n
 	}
-	s.auditEmit("admin", "admin.denied", map[string]any{"suppressed": total, "top_ips": topIPs(held, maxLoggedFields)})
+	if !s.auditEmit("admin", "admin.denied", map[string]any{"suppressed": total, "top_ips": topIPs(held, maxLoggedFields)}) {
+		s.holdDenied(held)
+	}
 }
 
 // settleDenied writes down what the windows held that are over by now. A process
@@ -1413,7 +1497,9 @@ func (s *Server) noteAdminDenied(r *http.Request) {
 		detail["suppressed"] = held
 	}
 	log.Printf("admin auth denied (ip %s, path %s, %d more suppressed in the last window)", safeLogValue(ip, 64), path, held)
-	s.auditEmit("admin", "admin.denied", detail)
+	if !s.auditEmit("admin", "admin.denied", detail) {
+		s.holdDenied(map[string]int{ip: held + 1})
+	}
 }
 
 // bearerFrom extracts credentials from Authorization: Bearer or, as a

@@ -184,6 +184,8 @@ type Store struct {
 	// retired is the hash of the inbound token each side had before its present
 	// one, by retiredKey. In memory only, so a restart forgets it.
 	retired map[string][sha256.Size]byte
+
+	syncFn func(*os.File) error // (*os.File).Sync; a test swaps it
 }
 
 // OpenStore reads the state file. A document xlate cannot have written is an
@@ -193,7 +195,7 @@ func OpenStore(path string) (*Store, error) {
 	// A save puts a new file in place of the old one. In place of a link, it
 	// would leave the file the link leads to behind, credentials included.
 	path = followLinks(path)
-	s := &Store{path: path, state: State{Version: stateVersion}, retired: map[string][sha256.Size]byte{}}
+	s := &Store{path: path, state: State{Version: stateVersion}, retired: map[string][sha256.Size]byte{}, syncFn: (*os.File).Sync}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil // first run; file materializes on first write
@@ -241,20 +243,63 @@ func (st *State) check() error {
 }
 
 // followLinks returns the file that path leads to, whether it is there yet or
-// not. Only the last part of the path matters: a file is replaced inside its
+// not. A path that is no link stays as it is: a file is replaced inside its
 // directory, however that is reached.
+//
+// The directories on the way to a link count. In a relative link, ".." is the
+// directory above the one the link is really in, so each one is followed before
+// the next part of the path is looked at. That is what filepath.EvalSymlinks
+// does, but it wants the file to be there. A Windows junction is a directory like
+// any other here, as it is there.
 func followLinks(path string) string {
-	for range 40 { // as many as Linux follows
-		to, err := os.Readlink(path)
-		if err != nil {
-			break // not a link
-		}
-		if !filepath.IsAbs(to) {
-			to = filepath.Join(filepath.Dir(path), to)
-		}
-		path = to
+	if !isLink(path) {
+		return path
 	}
-	return path
+	name := path
+	if runtime.GOOS == "windows" {
+		// The working directory may itself be reached through a link.
+		if abs, err := filepath.Abs(path); err == nil {
+			name = abs
+		}
+	}
+	// at has no links in it, so ".." can be taken off it by text.
+	at, todo := splitRoot(name)
+	for links := 0; len(todo) > 0; {
+		next := filepath.Join(at, todo[0])
+		todo = todo[1:]
+		if !isLink(next) {
+			at = next
+			continue
+		}
+		to, err := os.Readlink(next)
+		if links++; err != nil || links > 40 { // as many as Linux follows
+			return path // a loop, and opening it says so
+		}
+		root, parts := splitRoot(to)
+		if root != "" {
+			if filepath.VolumeName(root) == "" {
+				root = filepath.VolumeName(at) + root // on the same drive
+			}
+			at = root
+		}
+		todo = append(parts, todo...)
+	}
+	return at
+}
+
+func isLink(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode()&os.ModeSymlink != 0
+}
+
+// splitRoot takes a path apart: its root, which is empty for a relative path,
+// and the names after it.
+func splitRoot(path string) (root string, parts []string) {
+	rest := path[len(filepath.VolumeName(path)):]
+	if rest != "" && os.IsPathSeparator(rest[0]) {
+		root = path[:len(path)-len(rest)+1]
+	}
+	return root, strings.FieldsFunc(rest, func(c rune) bool { return c == '/' || c == filepath.Separator })
 }
 
 // ownerOnly takes away the access that group and others have to a file xlate
@@ -307,7 +352,7 @@ func (s *Store) persistLocked() error {
 		os.Remove(tmp)
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := s.syncFn(f); err != nil {
 		f.Close()
 		os.Remove(tmp)
 		return err
@@ -326,7 +371,7 @@ func (s *Store) persistLocked() error {
 		dir = "."
 	}
 	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
+		_ = s.syncFn(d)
 		_ = d.Close()
 	}
 	return nil
@@ -596,16 +641,17 @@ func (s *Store) Rotate(id, side, kind string) (string, error) {
 // because the account it holds
 // was loaded when the request began: writing that copy back would undo any
 // rotation or edit an admin made since, and restore a token that was just
-// retired.
-func (s *Store) SetEnabled(id string, enabled bool) error {
+// retired. It reports whether that changed anything: an account an admin has
+// disabled was not frozen by the tripwire.
+func (s *Store) SetEnabled(id string, enabled bool) (changed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, cur := s.findLocked(id)
 	if cur == nil {
-		return fmt.Errorf("%w: %q", errAccountNotFound, id)
+		return false, fmt.Errorf("%w: %q", errAccountNotFound, id)
 	}
 	if cur.Enabled == enabled {
-		return nil
+		return false, nil
 	}
 	before := cur.clone()
 	cur.Enabled, cur.Frozen = enabled, !enabled
@@ -613,9 +659,9 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 	// In place, like Rotate: the slice snapshot would not undo it.
 	if err := s.persistLocked(); err != nil {
 		*cur = *before
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 // SetDiscoverUntil persists only the discovery window; nil closes it. Like

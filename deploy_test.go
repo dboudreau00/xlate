@@ -328,18 +328,32 @@ func TestUnusableAnswersAreOnTheTrail(t *testing.T) {
 		return "http://" + ln.Addr().String()
 	}
 	const head = "Content-Type: application/json\r\nContent-Length: "
-	for name, c := range map[string]struct{ answer, code, kind string }{
-		"cut":        {"HTTP/1.1 200 OK\r\n" + head + "1000\r\n\r\n{\"partial\":", "upstream_read", "read"},
-		"oversize":   {"HTTP/1.1 200 OK\r\n" + head + "3000\r\n\r\n" + strings.Repeat("x", 3000), "upstream_oversize", "oversize"},
-		"odd-status": {"HTTP/1.1 042 Odd\r\n" + head + "2\r\n\r\n{}", "upstream_failed", "status"},
+	for name, c := range map[string]struct {
+		answer, code, kind string
+		status             int
+	}{
+		"cut":        {"HTTP/1.1 200 OK\r\n" + head + "1000\r\n\r\n{\"partial\":", "upstream_read", "read", 502},
+		"oversize":   {"HTTP/1.1 200 OK\r\n" + head + "3000\r\n\r\n" + strings.Repeat("x", 3000), "upstream_oversize", "oversize", 502},
+		"odd-status": {"HTTP/1.1 042 Odd\r\n" + head + "2\r\n\r\n{}", "upstream_failed", "status", 502},
+		// A refusal arrived with its status, whatever became of its body. As a 502
+		// it read like a reason to try again.
+		"refusal cut":      {"HTTP/1.1 422 No\r\nRetry-After: 30\r\n" + head + "1000\r\n\r\n{\"partial\":", "upstream_read", "read", 422},
+		"refusal oversize": {"HTTP/1.1 503 Busy\r\nRetry-After: 30\r\n" + head + "3000\r\n\r\n" + strings.Repeat("x", 3000), "upstream_oversize", "oversize", 503},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var trail string
-			ts := newAPI(t, func(s *Server) { s.maxBody, trail = 2048, s.audit.f.Name() })
+			var srv *Server
+			ts := newAPI(t, func(s *Server) { srv, s.maxBody, trail = s, 2048, s.audit.f.Name() })
 			acct := mustCreate(t, ts, map[string]any{"id": "x", "b": map[string]any{"target_url": raw(c.answer)}})
 			r := call(t, ts, "POST", "/t/x/a2b", sideToken(acct, "a"), `{"k":1}`)
-			if r.status != 502 || r.json(t)["code"] != c.code {
-				t.Errorf("want 502 %s, got %d %s", c.code, r.status, r.body)
+			if r.status != c.status || r.json(t)["code"] != c.code {
+				t.Errorf("want %d %s, got %d %s", c.status, c.code, r.status, r.body)
+			}
+			if got := r.hdr.Get("Retry-After"); (got == "30") != (c.status != 502) {
+				t.Errorf("Retry-After: got %q", got)
+			}
+			if e := srv.logs.List("x", 1)[0]; e.Status != c.status || e.Err != r.json(t)["error"] {
+				t.Errorf("the activity log says %d %q, the caller was told %s", e.Status, e.Err, r.body)
 			}
 			b, _ := os.ReadFile(trail)
 			if !strings.Contains(string(b), `"event":"ingest.error"`) || !strings.Contains(string(b), fmt.Sprintf("%q:%q", "kind", c.kind)) {

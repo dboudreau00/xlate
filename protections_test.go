@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -182,7 +183,7 @@ func TestStateFileIsReplacedNotRewritten(t *testing.T) {
 		t.Skipf("no hard links here: %v", err)
 	}
 	before, _ := os.ReadFile(was)
-	if err := s.SetEnabled("x", true); err != nil {
+	if _, err := s.SetEnabled("x", true); err != nil {
 		t.Fatal(err)
 	}
 	after, err := os.ReadFile(was)
@@ -203,7 +204,7 @@ func TestPersistFailureRollsBackSetEnabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	blockWrites(t, s)
-	if err := s.SetEnabled("x", false); err == nil {
+	if _, err := s.SetEnabled("x", false); err == nil {
 		t.Fatal("SetEnabled should have failed")
 	}
 	if a, _ := s.Get("x"); !a.Enabled {
@@ -265,8 +266,133 @@ func TestDrainCoversTheSlowestAccount(t *testing.T) {
 	if _, err := s.Create(asInput(Account{ID: "slow", TimeoutSec: 240})); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.MaxTimeout(); got != 240*time.Second {
+	if got := drainWindow(s); got != 245*time.Second {
 		t.Errorf("shutdown would wait %v for an account that may take 240s", got)
+	}
+}
+
+// Killed before it is done, a stop loses the records it waits for.
+func TestTheUnitGivesAStopItsTime(t *testing.T) {
+	b, err := os.ReadFile("deploy/xlate.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, after, _ := strings.Cut(string(b), "\nTimeoutStopSec=")
+	line, _, _ := strings.Cut(after, "\n")
+	given, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if need := (maxTimeoutSec+5)*time.Second + cutGrace + alertDrain; time.Duration(given)*time.Second < need {
+		t.Errorf("the unit gives %ds and a stop can take %s", given, need)
+	}
+}
+
+// A request that took longer than the drain window was dropped without an answer
+// and without a record, although its destination may have acted on it.
+func TestAStopCutsWhatItCannotWaitFor(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", secure), func(t *testing.T) {
+			captureLog(t)
+			var got atomic.Int32
+			arrived := make(chan struct{}, 8)
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				got.Add(1)
+				if r.Method == "PUT" { // the answer has begun
+					w.Header().Set("Content-Length", "100")
+					_, _ = io.WriteString(w, "{")
+					_ = http.NewResponseController(w).Flush()
+				}
+				arrived <- struct{}{}
+				<-r.Context().Done()
+			}))
+			defer up.Close()
+			var srv *Server
+			ts := newAPI(t, func(s *Server) { srv = s })
+			acct := mustCreate(t, ts, map[string]any{"id": "x", "b": map[string]any{"target_url": up.URL},
+				"a": map[string]any{"inbound_methods": []string{"POST", "PUT"}}})
+			rs := newRealServer(t, srv, secure)
+			client, scheme := rs.client(t), "http"
+			if secure {
+				scheme = "https"
+			}
+			answers := make(chan string, 8)
+			send := func(method, body string) {
+				req, _ := http.NewRequest(method, scheme+"://"+rs.addr+"/t/x/a2b", strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+sideToken(acct, "a"))
+				resp, err := client.Do(req)
+				if err != nil {
+					answers <- err.Error()
+					return
+				}
+				defer resp.Body.Close()
+				b, _ := io.ReadAll(resp.Body)
+				answers <- fmt.Sprint(resp.StatusCode, " ", string(b))
+			}
+			go send("POST", `{}`)
+			go send("PUT", `{}`)
+			<-arrived
+			<-arrived
+			// A third waits for a place to be translated in, and is not sent.
+			for range cap(srv.work.large) {
+				srv.work.large <- struct{}{}
+			}
+			go send("POST", bulk(largeBody))
+			time.Sleep(300 * time.Millisecond)
+
+			begin := time.Now()
+			finish(rs.hs, rs.cut, 100*time.Millisecond)
+			if took := time.Since(begin); took > cutGrace {
+				t.Errorf("the stop took %s", took)
+			}
+			_ = rs.hs.Close() // the end of the process
+			// What comes next in a stop is the last record, so theirs are there now.
+			recs := mtTrail(t, srv, "ingest.error")
+			if len(recs) != 3 {
+				t.Errorf("3 requests were cut, and the trail has %v", recs)
+			}
+			for _, r := range recs {
+				if r["kind"] != "stopped" {
+					t.Errorf("recorded as %v", r)
+				}
+			}
+			for range 3 {
+				if a := <-answers; !strings.HasPrefix(a, "502 ") || !strings.Contains(a, `"upstream_failed"`) {
+					t.Errorf("a caller got %s", a)
+				}
+			}
+			if n := got.Load(); n != 2 {
+				t.Errorf("the destination got %d requests, want 2", n)
+			}
+		})
+	}
+}
+
+// A handler that does not come back must not keep the process from ending.
+func TestAStuckHandlerDoesNotHoldUpAStop(t *testing.T) {
+	logs := captureLog(t)
+	release, entered := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	hs := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(entered)
+		<-release
+	}))
+	cut := cuttable(hs.Config)
+	hs.Start()
+	go func() {
+		if resp, err := http.Get(hs.URL); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-entered
+	begin := time.Now()
+	finish(hs.Config, cut, 50*time.Millisecond)
+	if took := time.Since(begin); took > 2*cutGrace {
+		t.Errorf("the stop took %s", took)
+	}
+	if !strings.Contains(logs.String(), "still in flight 5s after they were cut") {
+		t.Errorf("nothing in the log: %s", logs.String())
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -360,6 +361,30 @@ func TestAdvQueryNameCannotSpellTheEnginesArray(t *testing.T) {
 	}
 	if b.hits() != 0 {
 		t.Error("a refused query reached the destination")
+	}
+}
+
+// The target fixes scope[tenant]. One level below it a partner could still put a
+// value of its own in that place, for a destination that reads brackets.
+func TestAdvQueryCannotReachBelowAFixedParameter(t *testing.T) {
+	ts := newAPI(t)
+	b := newMtPartner(t)
+	d := mtDoc("fix", newMtPartner(t), b, mtAllMethods, nil)
+	d["b"].(map[string]any)["target_url"] = b.URL + "/x?scope[tenant]=acme"
+	mustCreate(t, ts, d)
+	for _, name := range []string{"scope[tenant][0]", "scope[tenant][]", "scope[tenant][x]", "scope[tenant]x", "scope[tenant", "Scope[tenant][x]"} {
+		for _, m := range []string{"GET", "DELETE"} {
+			r := call(t, ts, m, "/t/fix/a2b?"+url.Values{name: {"evil"}}.Encode(), mtAIn, nil)
+			if r.status != 400 || r.json(t)["code"] != "validation_failed" {
+				t.Errorf("%s %s: got %d %s", m, name, r.status, r.body)
+			}
+		}
+	}
+	if b.hits() != 0 {
+		t.Error("a refused query reached the destination")
+	}
+	if r := call(t, ts, "GET", "/t/fix/a2b?scope[other]=1", mtAIn, nil); r.status != 200 {
+		t.Errorf("another entry of the same list: got %d %s", r.status, r.body)
 	}
 }
 

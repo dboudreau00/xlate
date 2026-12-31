@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,6 +143,35 @@ func TestEnablingAnAccountArmsItsTripwire(t *testing.T) {
 	NewTripwire(1, time.Minute, time.Minute, "lock").Rearm("never seen") // nothing to do, and no panic
 }
 
+// The number of trips says how often an account was attacked. Pressing Reset after
+// each lock, as the guide says to, made every one of them the first.
+func TestAResetKeepsTheNumberOfTrips(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv, s.trip = s, NewTripwire(2, time.Minute, time.Hour, "lock") })
+	mustCreate(t, ts, map[string]any{"id": "x"})
+	attack := func(number string) {
+		t.Helper()
+		if got := guess(t, ts, "x", 4); got != "401 401 401 429" {
+			t.Errorf("before trip %s: %s", number, got)
+		}
+		trips := mtTrail(t, srv, "tripwire.trip")
+		if n := fmt.Sprint(trips[len(trips)-1]["trip_number"]); n != number {
+			t.Errorf("trip_number %s, want %s", n, number)
+		}
+	}
+	for _, number := range []string{"1", "2", "3"} {
+		attack(number)
+		r := admin(t, ts, "POST", "/api/admin/accounts/x/tripwire/reset", nil).json(t)["tripwire"].(map[string]any)
+		if r["state"] != "armed" || fmt.Sprint(r["count"]) != "0" || fmt.Sprint(r["trips"]) != number {
+			t.Errorf("after the reset: %v, want armed with %s trips", r, number)
+		}
+	}
+	// They are the account's own, not those of its name.
+	admin(t, ts, "DELETE", "/api/admin/accounts/x", nil)
+	mustCreate(t, ts, map[string]any{"id": "x"})
+	attack("1")
+}
+
 // Which accounts the tripwire disabled was known until the next restart, and an
 // admin then found one that was off for no reason to be seen.
 func TestAFrozenAccountSaysSo(t *testing.T) {
@@ -229,6 +259,172 @@ func TestAGuessIsCountedBeforeItsRecordIsOnDisk(t *testing.T) {
 	}
 	if n := len(mtTrail(t, srv, "ingest.denied")); n != 6 {
 		t.Errorf("%d of %d guesses were answered, want 6", n, guesses)
+	}
+}
+
+// Guesses that arrive together were all past the gate before the first of them was
+// counted, and each was told whether it was right.
+func TestGuessesThatArriveTogether(t *testing.T) {
+	for range 10 {
+		var srv *Server
+		ts := newAPI(t, func(s *Server) { srv = s })
+		mustCreate(t, ts, map[string]any{"id": "x"})
+		h := srv.routes()
+		var told atomic.Int32
+		var wg sync.WaitGroup
+		begin := make(chan struct{})
+		for range 200 {
+			wg.Go(func() {
+				r := httptest.NewRequest("POST", "/t/x/a2b", strings.NewReader(`{}`))
+				r.Header.Set("Authorization", "Bearer "+wrongToken)
+				w := httptest.NewRecorder()
+				<-begin
+				h.ServeHTTP(w, r)
+				if w.Code == 401 {
+					told.Add(1)
+				}
+			})
+		}
+		close(begin)
+		wg.Wait()
+		trips := mtTrail(t, srv, "tripwire.trip")
+		if n := told.Load(); n < 1 || n > 6 || len(trips) != 1 {
+			t.Fatalf("%d of 200 guesses were answered 401 and %d trips recorded, want at most 6 and one", n, len(trips))
+		}
+	}
+}
+
+// A freeze takes several disk syncs, and the account was open during all of them.
+// The lock that closes it meanwhile must not outlive the freeze: an admin who
+// enables the account would find it shut.
+func TestAnAccountIsClosedWhileItsFreezeIsSaved(t *testing.T) {
+	var srv *Server
+	// A lock as short as this one is not what the freeze has to rely on.
+	ts := newAPI(t, func(s *Server) { srv, s.trip = s, NewTripwire(2, time.Minute, time.Nanosecond, "freeze") })
+	acct := mustCreate(t, ts, map[string]any{"id": "x"})
+	right := func() string {
+		r := call(t, ts, "POST", "/t/x/a2b", sideToken(acct, "a"), `{}`)
+		return fmt.Sprint(r.status, " ", r.json(t)["code"])
+	}
+	guess(t, ts, "x", 2)
+	works := srv.audit.syncFn
+	entered, release := blockSyncs(t, srv.audit, nil)
+	done := make(chan string)
+	go func() { done <- guess(t, ts, "x", 1) }()
+	<-entered
+	written := func() uint64 {
+		srv.audit.mu.Lock()
+		defer srv.audit.mu.Unlock()
+		return srv.audit.seq
+	}
+	before, got := written(), make(chan string, 1)
+	go func() { got <- right() }()
+	// Refused, it leaves a record, and waits for the disk as well.
+	waitFor(t, "the request with the right token", func() bool { return len(got) > 0 || written() > before })
+	release()
+	if first := <-done; first != "401" {
+		t.Errorf("the attempt that tripped it got %s, want 401", first)
+	}
+	if g := <-got; g != "429 account_locked" {
+		t.Errorf("while the freeze was being saved, the right token got %s", g)
+	}
+	srv.audit.syncMu.Lock()
+	srv.audit.syncFn = works
+	srv.audit.syncMu.Unlock()
+
+	if g := right(); g != "403 account_disabled" {
+		t.Errorf("frozen, and the right token got %s", g)
+	}
+	if st := srv.trip.Status("x")["state"]; st != "tripped" {
+		t.Errorf("frozen, and the tripwire is %v", st)
+	}
+	if r := admin(t, ts, "PUT", "/api/admin/accounts/x", map[string]any{"enabled": true}); r.status != 200 {
+		t.Fatalf("PUT: %d %s", r.status, r.body)
+	}
+	if g := right(); g != "502 no_target" {
+		t.Errorf("enabled again, and the right token got %s", g)
+	}
+}
+
+// The end of one freeze is not the end of a later trip's lock.
+func TestAFreezeEndsOnlyItsOwnLock(t *testing.T) {
+	tw := NewTripwire(0, time.Minute, time.Hour, "freeze")
+	first := tw.RecordDenied("x", "192.0.2.1")
+	tw.Rearm("x") // an admin was quicker
+	second := tw.RecordDenied("x", "192.0.2.1")
+	tw.Frozen("x", first.Trips)
+	if locked, _ := tw.Gate("x"); !locked {
+		t.Error("the first freeze opened the account while the second was being saved")
+	}
+	tw.Frozen("x", second.Trips)
+	if locked, _ := tw.Gate("x"); locked {
+		t.Error("still locked after its own freeze")
+	}
+	tw.Frozen("never seen", 1) // nothing to do, and no panic
+}
+
+// The trail said that the tripwire had frozen an account that an admin had
+// disabled, and the account's own document did not agree.
+func TestAnAccountDisabledByHandIsNotFrozen(t *testing.T) {
+	var srv *Server
+	hook, alerts := alertHook(t)
+	ts := newAPI(t, func(s *Server) {
+		srv, s.trip = s, NewTripwire(2, time.Minute, time.Hour, "freeze")
+		s.alerter = NewAlerter(hook, "", s.audit)
+	})
+	acct := mustCreate(t, ts, map[string]any{"id": "x", "enabled": false})
+	guess(t, ts, "x", 3)
+	if a := nextAlert(t, alerts); a["action_taken"] != "account was already disabled" {
+		t.Errorf("the alert says %v", a["action_taken"])
+	}
+	if n := len(mtTrail(t, srv, "tripwire.trip")); n != 1 {
+		t.Errorf("%d trips on the trail, want 1", n)
+	}
+	if recs := mtTrail(t, srv, "account.frozen"); len(recs) != 0 {
+		t.Errorf("the trail says %v", recs)
+	}
+	if a, _ := srv.store.Get("x"); a.Frozen {
+		t.Error("the document says frozen")
+	}
+	if r := call(t, ts, "POST", "/t/x/a2b", sideToken(acct, "a"), `{}`); r.status != 403 {
+		t.Errorf("the right token got %d, want 403", r.status)
+	}
+
+	// One that was open is, and the trail says who did it.
+	mustCreate(t, ts, map[string]any{"id": "open"})
+	guess(t, ts, "open", 3)
+	if a := nextAlert(t, alerts); a["action_taken"] != "account disabled" {
+		t.Errorf("the alert for an open account says %v", a["action_taken"])
+	}
+	if recs := mtTrail(t, srv, "account.frozen"); len(recs) != 1 || recs[0]["account"] != "open" || recs[0]["by"] != "tripwire" {
+		t.Errorf("the trail says %v, want one freeze by the tripwire", recs)
+	}
+}
+
+// Nothing happens at the moment a lock runs out, so the console went on showing a
+// quiet account as tripped until its next request.
+func TestATripThatIsOverIsShownAsArmed(t *testing.T) {
+	for _, mode := range []string{"lock", "alert"} {
+		tw := NewTripwire(1, time.Minute, time.Hour, mode)
+		tw.RecordDenied("x", "192.0.2.1")
+		tw.RecordDenied("x", "192.0.2.1")
+		if st := tw.Status("x"); st["state"] == "armed" || st["count"] != 2 {
+			t.Errorf("%s: just tripped, and the state is %v", mode, st)
+		}
+		age(tw, "x", time.Hour)
+		if st := tw.Status("x"); st["state"] != "armed" || st["count"] != 0 || st["trips"] != 1 {
+			t.Errorf("%s: an hour later the state is %v", mode, st)
+		}
+		if tw.RecordDenied("x", "192.0.2.1") != nil || tw.RecordDenied("x", "192.0.2.1") == nil {
+			t.Errorf("%s: it does not count from the beginning again", mode)
+		}
+	}
+	// A freeze is over when an admin says so.
+	tw := NewTripwire(0, time.Minute, time.Hour, "freeze")
+	tw.Frozen("x", tw.RecordDenied("x", "192.0.2.1").Trips)
+	age(tw, "x", time.Hour)
+	if st := tw.Status("x")["state"]; st != "tripped" {
+		t.Errorf("freeze: an hour later the state is %v", st)
 	}
 }
 
@@ -346,6 +542,16 @@ func TestAlertRetryAndFailureRecord(t *testing.T) {
 	}
 }
 
+// A receiver behind a proxy that is down answers with a code that has no name, and
+// the record gave no reason at all.
+func TestAlertFailureNamesTheStatus(t *testing.T) {
+	for code, want := range map[int]string{522: "webhook returned 522", 404: "webhook returned 404 Not Found"} {
+		if got := (&httpStatusError{code}).Error(); got != want {
+			t.Errorf("%d: %q, want %q", code, got, want)
+		}
+	}
+}
+
 // Webhook URLs carry credentials wherever a URL has room for one. net/http
 // writes the URL in its own way, so a search for the configured text misses it.
 func TestAlertFailureNamesTheHostOnly(t *testing.T) {
@@ -414,6 +620,30 @@ func TestAnAlertThatCannotBeRecordedIsLogged(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "AUDIT WRITE FAILED (alert.sent)") {
 		t.Errorf("not in the log:\n%s", logs.String())
+	}
+}
+
+// Addresses were counted for as long as the process ran, so an alert could name a
+// partner with an old token and not the attacker.
+func TestAnAlertNamesThoseWhoTrippedIt(t *testing.T) {
+	tw := NewTripwire(5, time.Minute, time.Hour, "lock")
+	for i := range 2000 {
+		// One every 40 seconds: the window is never empty and never full.
+		if tw.RecordDenied("x", fmt.Sprintf("198.51.100.%d", i%250)) != nil {
+			t.Fatal("tripped")
+		}
+		age(tw, "x", 40*time.Second)
+	}
+	var trip *TripInfo
+	for trip == nil {
+		trip = tw.RecordDenied("x", "203.0.113.66")
+	}
+	total := 0
+	for _, ip := range trip.TopIPs {
+		total += ip.Count
+	}
+	if first := trip.TopIPs[0]; first.IP != "203.0.113.66" || first.Count != 5 || total != trip.Count {
+		t.Errorf("%d refusals, and the alert names %v", trip.Count, trip.TopIPs)
 	}
 }
 

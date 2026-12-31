@@ -215,6 +215,19 @@ func TestNoWarningForReplacingAnEmptyObject(t *testing.T) {
 			t.Errorf("%s: %s with warnings %q, want %d", payload, canon(t, res.Out), res.Warnings, warned)
 		}
 	}
+	// Two levels down the map leaves {"name":{}}, which holds no more than {}.
+	pairs = []FieldPair{{A: "customer.name.first", B: "fname"}, {A: "cust_no", B: "customer"}}
+	for payload, warned := range map[string]int{
+		`{"customer":{"name":{"first":"J"}},"cust_no":7}`:             0,
+		`{"customer":{"name":{"first":"J","last":"D"}},"cust_no":7}`:  1,
+		`{"customer":{"name":{"first":"J"},"tags":[]},"cust_no":7}`:   1,
+		`{"customer":{"name":{"first":"J"},"note":null},"cust_no":7}`: 1,
+	} {
+		res := Translate(mustObj(t, payload), pairs, AtoB, TranslateOptions{})
+		if res.Warned != warned || canon(t, res.Out) != `{"customer":7,"fname":"J"}` {
+			t.Errorf("%s: %s with warnings %q, want %d", payload, canon(t, res.Out), res.Warnings, warned)
+		}
+	}
 }
 
 func TestNumericFidelity(t *testing.T) {
