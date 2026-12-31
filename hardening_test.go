@@ -503,6 +503,55 @@ func TestStalledReaderIsDropped(t *testing.T) {
 	}
 }
 
+// A request that is refused before its body is read used to end in a reset
+// connection when the connection was not to stay open, as with Python's urllib.
+// The caller never saw the 401, or the Retry-After of a 429.
+func TestARefusalArrivesOnAConnectionThatCloses(t *testing.T) {
+	ts := newAPI(t, func(s *Server) { s.trip = nil })
+	mustCreate(t, ts, map[string]any{"id": "x"})
+	addr := strings.TrimPrefix(ts.URL, "http://")
+	body := "{" + strings.Repeat(" ", 500_000) + "}"
+	for head, want := range map[string]string{
+		"POST /t/x/a2b HTTP/1.0\r\n":                                 "401",
+		"POST /t/x/a2b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n": "401",
+		"POST /t/nobody/a2b HTTP/1.0\r\n":                            "404",
+		"PUT /t/x/a2b HTTP/1.0\r\n":                                  "405",
+		"POST /api/admin/accounts HTTP/1.0\r\n":                      "401",
+	} {
+		for range 5 {
+			c, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+			_, _ = fmt.Fprintf(c, "%sAuthorization: Bearer wrong\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", head, len(body))
+			_, werr := io.WriteString(c, body)
+			got, err := io.ReadAll(c)
+			_ = c.Close()
+			if status := strings.SplitN(string(got), " ", 3); werr != nil || err != nil || len(status) < 2 || status[1] != want {
+				t.Fatalf("%q: want %s, got %.60q (write: %v, read: %v)", head, want, got, werr, err)
+			}
+		}
+	}
+}
+
+// A caller that sends Expect waits for the answer before it sends the body, so the
+// answer may not wait for the body.
+func TestARefusalDoesNotWaitForABodyThatIsHeldBack(t *testing.T) {
+	ts := newAPI(t)
+	mustCreate(t, ts, map[string]any{"id": "x"})
+	c, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(c, "POST /t/x/a2b HTTP/1.1\r\nHost: x\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 5000\r\n\r\n")
+	if got, err := io.ReadAll(c); err != nil || !strings.HasPrefix(string(got), "HTTP/1.1 401 ") {
+		t.Fatalf("want a 401 at once, got %.80q, %v", got, err)
+	}
+}
+
 // The deadline is for a client that has stopped, not for a slow one: as long as
 // it keeps reading it gets everything, however long the whole body takes.
 func TestSlowReaderGetsTheWholeAnswer(t *testing.T) {

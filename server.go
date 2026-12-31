@@ -158,7 +158,7 @@ func (s *Server) routes() http.Handler {
 		jsonErrorCode(w, http.StatusNotFound, "not_found", "no such route")
 	})
 
-	return s.recovered(timedWrites(mux))
+	return s.recovered(timedWrites(s.readToTheEnd(mux)))
 }
 
 const (
@@ -193,6 +193,23 @@ func timedWrites(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		armWrite(w)
 		next.ServeHTTP(w, r)
+	})
+}
+
+// readToTheEnd takes in what a handler has left of a request body, because most
+// refusals (a wrong token, a locked account) are given before it is read. When the
+// connection is to close after the answer, which HTTP/1.0 and "Connection: close"
+// ask for, the system resets it over the unread bytes, and many callers see that
+// in place of the answer. On a connection that stays open net/http reads on by
+// itself. ReadTimeout bounds how long it may take.
+func (s *Server) readToTheEnd(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		// A body that is too long is not worth the wait, and a caller that asked
+		// first (Expect: 100-continue) has not sent any.
+		if r.Close && r.ContentLength != 0 && r.ContentLength <= s.maxBody && r.Header.Get("Expect") == "" {
+			_, _ = io.CopyN(io.Discard, r.Body, s.maxBody)
+		}
 	})
 }
 
