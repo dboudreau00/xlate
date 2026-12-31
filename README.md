@@ -391,7 +391,7 @@ curl localhost:8080/api/admin/accounts/contoso/discover -H "Authorization: Beare
 {"path": "lineItems[].sku",    "types": ["string"], "count": 1, "mappable": true}
 ```
 
-The response also carries `suggest`, a set of starter mapping rows built from the mappable paths. Shapes appear on the activity log entry too, until the window ends.
+The response also carries `suggest`, a set of starter mapping rows built from the mappable paths. A field that came as a plain value or `null` in one message and as an object or a list in another is offered by what is inside it, because a map cannot take both. Shapes appear on the activity log entry too, until the window ends.
 
 In the console, the account editor has a **Field discovery** card: start or stop the window, see every observed path with its type and how often it arrived, and click **Add pair** to drop one straight into the field map with the other side left blank to fill in. Paths a map cannot address (containers, collapsed identifier maps, arrays themselves, and names that contain a dot) are listed but marked *not mappable*.
 
