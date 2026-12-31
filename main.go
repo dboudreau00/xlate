@@ -83,6 +83,9 @@ func main() {
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
+	if err := checkArgs(flag.CommandLine); err != nil {
+		log.Fatal(err)
+	}
 
 	if *showVersion {
 		fmt.Println("xlate " + version)
@@ -261,6 +264,26 @@ func main() {
 		log.Fatalf("serve: %v", err)
 	}
 	<-done
+}
+
+// checkArgs refuses what flag.Parse lets through. It stops at the first word that
+// is no flag, and every flag after that one, the state file and the trail among
+// them, would be dropped without a word. The word may be half of a secret with a
+// space in it, so only its place is named.
+//
+// An empty -verify-audit is what a script passes when its variable is not set. It
+// would start a gateway in place of the check.
+func checkArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("argument %d is not a flag, and nothing after it would be read; put a value that has spaces in quotes, and write a yes/no flag on its own or with =, as in -trust-proxy=true", len(os.Args)-fs.NArg())
+	}
+	var err error
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "verify-audit" && f.Value.String() == "" {
+			err = errors.New("-verify-audit needs the path of a trail")
+		}
+	})
+	return err
 }
 
 // alertDrain is how long a stop waits for alerts that are being delivered. Two

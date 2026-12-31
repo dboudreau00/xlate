@@ -34,6 +34,33 @@ func runOnce(t *testing.T, env []string, args ...string) string {
 	return string(out)
 }
 
+// A word that is no flag ended the flags. What came after it was dropped, and
+// xlate ran without the state file, the trail and the token it had been given.
+func TestWhatIsNotReadIsRefused(t *testing.T) {
+	binary(t) // built from this directory
+	dir := t.TempDir()
+	t.Chdir(dir) // where the default files would go
+	state := filepath.Join(dir, "s.json")
+	for _, c := range []struct {
+		want string
+		args []string
+	}{
+		{"argument 4 is not a flag", []string{"-listen", "127.0.0.1:0", "-trust-proxy", "true", "-state", state}},
+		{"argument 5 is not a flag", []string{"-state", state, "-alert-secret", "half-of", "a-secret", "-listen", "127.0.0.1:0"}},
+		{"argument 3 is not a flag", []string{"-verify-audit", filepath.Join(dir, "a.jsonl"), "a-secret"}},
+		// What `-verify-audit "$FILE"` is with no FILE.
+		{"-verify-audit needs the path", []string{"-listen", "127.0.0.1:0", "-state", state, "-verify-audit", ""}},
+	} {
+		out := runOnce(t, []string{"XLATE_ADMIN_TOKEN=" + adminTok}, c.args...)
+		if !strings.Contains(out, c.want) || strings.Contains(out, "a-secret") {
+			t.Errorf("%v: %s", c.args, out)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*")); len(left) != 0 {
+		t.Errorf("a start that was refused left files: %v", left)
+	}
+}
+
 func TestMisconfiguredFirstStartIsRefused(t *testing.T) {
 	env := exampleEnv(t)
 	dir := t.TempDir()

@@ -153,7 +153,7 @@ Every shot below is the embedded console running the demo (`./demo/demo.ps1 -Min
 | `-trip-mode` | `lock` | tripwire action: `lock` \| `freeze` \| `alert` |
 | `-trust-proxy` | `false` | trust first `X-Forwarded-For` hop (only behind a proxy that replaces the header); an entry that is not an IP address is ignored |
 
-Flags are validated at startup, so a typo fails fast instead of producing a quietly misconfigured server. The placeholder values in `deploy/xlate.env.example` are refused too. The port is taken before the state file and the trail are opened, so a second copy started by mistake stops without touching them. On another port it stops too: a running xlate holds a lock on both files, in an empty `.lock` file beside each, which stays there. Where no lock can be had (a directory xlate may not write to, some network file systems), it says so in the log and starts.
+Flags are validated at startup, so a typo fails fast instead of producing a quietly misconfigured server. A word that is not a flag stops the start as well, because nothing after it would be read: write `-trust-proxy` or `-trust-proxy=true`, not `-trust-proxy true`. The placeholder values in `deploy/xlate.env.example` are refused too. The port is taken before the state file and the trail are opened, so a second copy started by mistake stops without touching them. On another port it stops too: a running xlate holds a lock on both files, in an empty `.lock` file beside each, which stays there. Where no lock can be had (a directory xlate may not write to, some network file systems), it says so in the log and starts.
 
 ## Data plane
 
