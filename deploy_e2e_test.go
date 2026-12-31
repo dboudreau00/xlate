@@ -220,7 +220,7 @@ func TestAStopFinishesWhatIsUnderWay(t *testing.T) {
 			t.Errorf("verify: %s", out)
 		}
 	}
-	arrived := make(chan struct{})
+	arrived := make(chan struct{}, 1)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		arrived <- struct{}{}
@@ -231,7 +231,7 @@ func TestAStopFinishesWhatIsUnderWay(t *testing.T) {
 
 	t.Run("a request", func(t *testing.T) {
 		in := start(t)
-		acct := mkAccount(t, in, map[string]any{"id": "slow", "b": map[string]any{"target_url": slow.URL}})
+		acct := mkAccount(t, in, map[string]any{"id": "slow", "timeout_sec": 240, "b": map[string]any{"target_url": slow.URL}})
 		answer := make(chan string, 1)
 		go func() {
 			defer close(answer) // do gives up when the connection breaks
@@ -242,6 +242,42 @@ func TestAStopFinishesWhatIsUnderWay(t *testing.T) {
 		stopped(t, in, `"event":"ingest.ok"`)
 		if got := <-answer; got != `200 {"late":true}` {
 			t.Errorf("the request under way got %s", got)
+		}
+		if !strings.Contains(in.log.String(), "draining up to 4m5s") {
+			t.Errorf("the slowest account may take 240 seconds:\n%s", in.log.String())
+		}
+	})
+	t.Run("a request that takes too long", func(t *testing.T) {
+		stuck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			arrived <- struct{}{}
+			<-r.Context().Done()
+		}))
+		defer stuck.Close()
+		in := start(t)
+		acct := mkAccount(t, in, map[string]any{"id": "x", "timeout_sec": 60, "b": map[string]any{"target_url": stuck.URL}})
+		answer := make(chan string, 1)
+		go func() {
+			defer close(answer)
+			st, _, b := do(t, "POST", in.base+"/t/x/a2b", inboundToken(acct, "a"), `{}`, nil)
+			answer <- itoa(st) + " " + string(b)
+		}()
+		<-arrived
+		// It has 60 seconds. The stop knows only of the 15 every account has now.
+		if st, _, b := do(t, "DELETE", in.base+"/api/admin/accounts/x", adminTok, nil, nil); st != 204 {
+			t.Fatalf("delete: %d %s", st, b)
+		}
+		go func() { // whoever is impatient sends the signal again
+			time.Sleep(2 * time.Second)
+			_ = in.cmd.Process.Signal(syscall.SIGTERM)
+		}()
+		begin := time.Now()
+		stopped(t, in, `"kind":"stopped"`)
+		if took := time.Since(begin); took < 20*time.Second || took > 25*time.Second {
+			t.Errorf("the stop took %s, want the window of 20s and a moment", took)
+		}
+		if got := <-answer; !strings.HasPrefix(got, "502 ") {
+			t.Errorf("the request that was cut got %s", got)
 		}
 	})
 	t.Run("an alert, and denials that were held back", func(t *testing.T) {

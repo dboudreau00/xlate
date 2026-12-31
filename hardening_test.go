@@ -341,6 +341,8 @@ func shortWriteTimeout(t *testing.T, d time.Duration) {
 // realServer is the real routes behind the production listener config. Over TLS
 // it speaks HTTP/2 to a client that offers it.
 type realServer struct {
+	hs       *http.Server
+	cut      func()
 	addr     string
 	opened   atomic.Int32
 	closed   chan struct{} // one value per connection closed
@@ -355,6 +357,7 @@ func newRealServer(t *testing.T, srv *Server, secure bool) *realServer {
 		routes.ServeHTTP(w, r)
 		rs.returned <- r.Proto
 	}))
+	rs.hs, rs.cut = hs, cuttable(hs)
 	hs.ConnState = func(_ net.Conn, st http.ConnState) {
 		switch st {
 		case http.StateNew:

@@ -468,6 +468,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// and the destination may each take longer than writeTimeout.
 	disarmWrite(w)
 	free, ok := s.work.take(r.Context(), len(body))
+	if !ok && stopping(r) {
+		// Not sent, and the caller is still there: a 400 would tell it that
+		// something is wrong with the request.
+		s.hungUp(w, r, &entry, id, dirStr, method)
+		return
+	}
 	if !ok {
 		entry.Status, entry.Err = statusHungUp, "the caller hung up"
 		jsonErrorCode(w, http.StatusBadRequest, "bad_body", "could not read body")
@@ -663,7 +669,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	free()
 	resp, err := s.client.Do(req)
 	if err != nil && r.Context().Err() != nil {
-		s.hungUp(w, &entry, id, dirStr, method)
+		s.hungUp(w, r, &entry, id, dirStr, method)
 		return
 	}
 	if err != nil {
@@ -713,7 +719,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, s.maxBody+1))
 	if err != nil && r.Context().Err() != nil {
-		s.hungUp(w, &entry, id, dirStr, method)
+		s.hungUp(w, r, &entry, id, dirStr, method)
 		return
 	}
 	if err != nil {
@@ -780,7 +786,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if first := openingByte(doc); !unread && (first == '{' || (rooted && first == '[')) {
 		free, ok := s.work.take(r.Context(), len(doc))
 		if !ok {
-			s.hungUp(w, &entry, id, dirStr, method)
+			s.hungUp(w, r, &entry, id, dirStr, method)
 			return
 		}
 		defer free()
@@ -849,14 +855,22 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 // wait for the answer. It is the number nginx uses for it.
 const statusHungUp = 499
 
-// hungUp records a forward that ended because its caller went away. The
-// destination has the request and may have acted on it. It is not at fault, so
-// this must not count as one of its failures. What is written reaches only a
-// caller that closed its sending side and still listens.
-func (s *Server) hungUp(w http.ResponseWriter, entry *LogEntry, id, dir, method string) {
+// stopping reports whether the request was cut by a stop, and not by its caller.
+func stopping(r *http.Request) bool { return errors.Is(context.Cause(r.Context()), errStopping) }
+
+// hungUp records a forward that ended because its caller went away, or because a
+// stop could not wait for it any longer. The destination may have the request and
+// may have acted on it. It is not at fault, so this must not count as one of its
+// failures. What is written reaches a caller that was cut, and one that closed
+// its sending side and still listens.
+func (s *Server) hungUp(w http.ResponseWriter, r *http.Request, entry *LogEntry, id, dir, method string) {
+	kind := "caller_gone"
 	entry.Status, entry.Err = statusHungUp, "the caller hung up"
+	if stopping(r) {
+		kind, entry.Err = "stopped", "cut by a stop"
+	}
 	s.auditEmit("account:"+id, "ingest.error", map[string]any{
-		"account": id, "dir": dir, "method": method, "kind": "caller_gone",
+		"account": id, "dir": dir, "method": method, "kind": kind,
 	})
 	jsonErrorCode(w, http.StatusBadGateway, "upstream_failed", "upstream request failed")
 }
