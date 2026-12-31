@@ -435,11 +435,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		entry.Status = http.StatusTooManyRequests
 		entry.Err = "rate limited"
 		entry.RateLimited = true
-		if refusal.Report {
-			s.auditEmit("account:"+id, "ingest.limited", map[string]any{
-				"account": id, "dir": dirStr, "method": method, "ip": ip,
-				"limit_per_min": acct.RateLimitPerMin, "refused": refusal.Suppressed,
-			})
+		if refusal.Report && !s.auditEmit("account:"+id, "ingest.limited", map[string]any{
+			"account": id, "dir": dirStr, "method": method, "ip": ip,
+			"limit_per_min": acct.RateLimitPerMin, "refused": refusal.Suppressed,
+		}) {
+			s.limiter.Unreported(id, dir, refusal.Suppressed)
 		}
 		jsonErrorCode(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
 		return
@@ -1379,6 +1379,27 @@ func (s *Server) endDenied(now time.Time) map[string]int {
 	return held
 }
 
+// holdDenied counts denials whose record could not be written as held back, so
+// that a later one accounts for them.
+func (s *Server) holdDenied(held map[string]int) {
+	s.adminDeniedMu.Lock()
+	defer s.adminDeniedMu.Unlock()
+	for ip, n := range held {
+		d := s.adminDenied[ip]
+		if d == nil && len(s.adminDenied) >= maxAdminSeen {
+			ip = manyAddresses
+			d = s.adminDenied[ip]
+		}
+		if d == nil {
+			// Its window is a new one: a disk that is full is not asked again for
+			// every request.
+			d = &deniedWindow{until: time.Now().Add(adminDeniedWindow)}
+			s.adminDenied[ip] = d
+		}
+		d.held += n
+	}
+}
+
 // recordHeld writes down denials whose address has gone quiet since, in one
 // record however many addresses there are.
 func (s *Server) recordHeld(held map[string]int) {
@@ -1389,7 +1410,9 @@ func (s *Server) recordHeld(held map[string]int) {
 	for _, n := range held {
 		total += n
 	}
-	s.auditEmit("admin", "admin.denied", map[string]any{"suppressed": total, "top_ips": topIPs(held, maxLoggedFields)})
+	if !s.auditEmit("admin", "admin.denied", map[string]any{"suppressed": total, "top_ips": topIPs(held, maxLoggedFields)}) {
+		s.holdDenied(held)
+	}
 }
 
 // settleDenied writes down what the windows held that are over by now. A process
@@ -1441,7 +1464,9 @@ func (s *Server) noteAdminDenied(r *http.Request) {
 		detail["suppressed"] = held
 	}
 	log.Printf("admin auth denied (ip %s, path %s, %d more suppressed in the last window)", safeLogValue(ip, 64), path, held)
-	s.auditEmit("admin", "admin.denied", detail)
+	if !s.auditEmit("admin", "admin.denied", detail) {
+		s.holdDenied(map[string]int{ip: held + 1})
+	}
 }
 
 // bearerFrom extracts credentials from Authorization: Bearer or, as a

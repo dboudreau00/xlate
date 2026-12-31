@@ -268,6 +268,75 @@ func TestAdminDenialsAreCountedPerAddress(t *testing.T) {
 	expect(append(fourth, "192.0.2.3 <nil> <nil>", "<nil> 2 [map[count:2 ip:192.0.2.3]]", "192.0.2.4 <nil> <nil>")...)
 }
 
+// A denial whose record could not be written was lost, and so were the ones it
+// would have accounted for.
+func TestDenialsThatCouldNotBeWrittenAreCountedLater(t *testing.T) {
+	captureLog(t)
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv, s.trustProxy = s, true })
+	from := func(ip string, times int) {
+		for range times {
+			call(t, ts, "GET", "/api/admin/accounts", wrongToken, nil, map[string]string{"X-Forwarded-For": ip})
+		}
+	}
+	settle := func() { srv.settleDenied(time.Now().Add(adminDeniedWindow)) }
+	from("192.0.2.1", 10) // one record, nine held back
+	works := fullDisk(srv.audit)
+	from("192.0.2.2", 5) // the first of them fails
+	settle()             // and so does the record for both
+	settle()
+	from("192.0.2.2", 1)
+	works()
+	from("192.0.2.2", 1)
+	settle()
+	recs := mtTrail(t, srv, "admin.denied")
+	if len(recs) != 2 || fmt.Sprint(recs[1]["suppressed"]) != "16" ||
+		fmt.Sprint(recs[1]["top_ips"]) != "[map[count:9 ip:192.0.2.1] map[count:7 ip:192.0.2.2]]" {
+		t.Errorf("17 denials, and the trail has %v", recs)
+	}
+	settle()
+	if n := len(mtTrail(t, srv, "admin.denied")); n != 2 {
+		t.Errorf("counted twice: %d records", n)
+	}
+
+	// The next record of the address itself carries them as well.
+	works = fullDisk(srv.audit)
+	from("192.0.2.3", 1)
+	works()
+	srv.adminDeniedMu.Lock()
+	srv.adminDenied["192.0.2.3"].until = time.Now()
+	srv.adminDeniedMu.Unlock()
+	from("192.0.2.3", 1)
+	if recs = mtTrail(t, srv, "admin.denied"); len(recs) != 3 || fmt.Sprint(recs[2]["suppressed"]) != "1" {
+		t.Errorf("the record that failed is not in the next one: %v", recs)
+	}
+}
+
+// What cannot be written must not grow the table either.
+func TestDenialsHeldForLaterAreBounded(t *testing.T) {
+	s := &Server{adminDenied: map[string]*deniedWindow{}}
+	for i := range maxAdminSeen + 500 {
+		s.holdDenied(map[string]int{fmt.Sprintf("10.0.%d.%d", i/256, i%256): 2})
+	}
+	if n := len(s.adminDenied); n != maxAdminSeen+1 || s.adminDenied[manyAddresses].held != 1000 {
+		t.Errorf("%d addresses, %+v for the others", n, s.adminDenied[manyAddresses])
+	}
+}
+
+// fullDisk makes every write of the trail fail until works is called.
+func fullDisk(a *AuditLog) (works func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	good := a.f
+	a.f, _ = os.Open(good.Name()) // cannot be written to
+	return func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		_ = a.f.Close()
+		a.f = good
+	}
+}
+
 func TestAdminDenialsAreBounded(t *testing.T) {
 	captureLog(t)
 	s := &Server{adminDenied: map[string]*deniedWindow{}, audit: openGroupAudit(t)}

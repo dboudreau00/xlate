@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -252,6 +253,31 @@ func TestRateLimitIsAuditedOncePerWindowAndCountedApart(t *testing.T) {
 	if e := logs[0].(map[string]any); e["status"].(json.Number).String() != "429" || e["err"] != "rate limited" {
 		t.Errorf("activity entry = %v", e)
 	}
+}
+
+// A count whose record could not be written goes into the next one.
+func TestRateLimitCountSurvivesAFullDisk(t *testing.T) {
+	captureLog(t)
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv = s })
+	up, _ := strictUpstream(t, `{"y":1}`)
+	tok := sideToken(mustCreate(t, ts, limitedAccountDoc("limited", up.URL, 1)), "a")
+	l, now := fakeClockLimiter()
+	srv.limiter = l
+	send := func(times int) {
+		for range times {
+			call(t, ts, "POST", "/t/limited/a2b", tok, `{"x":1}`)
+		}
+	}
+	works := fullDisk(srv.audit)
+	send(5) // one passes; the record of the other four fails
+	works()
+	*now = now.Add(rateReportEvery)
+	send(1)
+	if recs := mtTrail(t, srv, "ingest.limited"); len(recs) != 1 || fmt.Sprint(recs[0]["refused"]) != "5" {
+		t.Errorf("5 refused, and the trail has %v", recs)
+	}
+	NewRateLimiter().Unreported("deleted meanwhile", AtoB, 1) // nothing to do, and no panic
 }
 
 func TestRateLimitSettingValidationAndPutRetention(t *testing.T) {
