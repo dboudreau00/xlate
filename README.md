@@ -326,7 +326,7 @@ All under `Authorization: Bearer <admin token>`:
 | `POST /api/admin/accounts/{id}/test` | dry run: translated preview (transforms included), nothing forwarded |
 | `POST /api/admin/accounts/{id}/tripwire/reset` | clear counter, lock, and tripped flag |
 | `GET /api/admin/tripwire` | tripwire state for all accounts |
-| `GET /api/admin/logs?account=&limit=` | activity ring, newest first; `size` is how many requests it holds |
+| `GET /api/admin/logs?account=&limit=` | activity ring, newest first; `limit` is 100 unless given and at most 5000, `size` is how many requests the ring holds |
 | `GET /api/admin/stats` | node counters for the dashboard |
 | `GET/POST/DELETE /api/admin/accounts/{id}/discover` | read / open-close / clear field discovery |
 | `GET /healthz` | unauthenticated liveness |

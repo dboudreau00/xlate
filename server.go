@@ -1241,12 +1241,14 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// maxLogRows is the most rows of the activity log in one answer.
+const maxLogRows = 5000
+
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	limit := 100
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 5000 {
-			limit = n
-		}
+	// Too large a number is still a number: Atoi returns the largest there is.
+	if n, _ := strconv.Atoi(r.URL.Query().Get("limit")); n > 0 {
+		limit = min(n, maxLogRows)
 	}
 	s.forgetExpiredShapes()
 	entries := s.logs.List(r.URL.Query().Get("account"), limit)
