@@ -143,6 +143,35 @@ func TestEnablingAnAccountArmsItsTripwire(t *testing.T) {
 	NewTripwire(1, time.Minute, time.Minute, "lock").Rearm("never seen") // nothing to do, and no panic
 }
 
+// The number of trips says how often an account was attacked. Pressing Reset after
+// each lock, as the guide says to, made every one of them the first.
+func TestAResetKeepsTheNumberOfTrips(t *testing.T) {
+	var srv *Server
+	ts := newAPI(t, func(s *Server) { srv, s.trip = s, NewTripwire(2, time.Minute, time.Hour, "lock") })
+	mustCreate(t, ts, map[string]any{"id": "x"})
+	attack := func(number string) {
+		t.Helper()
+		if got := guess(t, ts, "x", 4); got != "401 401 401 429" {
+			t.Errorf("before trip %s: %s", number, got)
+		}
+		trips := mtTrail(t, srv, "tripwire.trip")
+		if n := fmt.Sprint(trips[len(trips)-1]["trip_number"]); n != number {
+			t.Errorf("trip_number %s, want %s", n, number)
+		}
+	}
+	for _, number := range []string{"1", "2", "3"} {
+		attack(number)
+		r := admin(t, ts, "POST", "/api/admin/accounts/x/tripwire/reset", nil).json(t)["tripwire"].(map[string]any)
+		if r["state"] != "armed" || fmt.Sprint(r["count"]) != "0" || fmt.Sprint(r["trips"]) != number {
+			t.Errorf("after the reset: %v, want armed with %s trips", r, number)
+		}
+	}
+	// They are the account's own, not those of its name.
+	admin(t, ts, "DELETE", "/api/admin/accounts/x", nil)
+	mustCreate(t, ts, map[string]any{"id": "x"})
+	attack("1")
+}
+
 // Which accounts the tripwire disabled was known until the next restart, and an
 // admin then found one that was off for no reason to be seen.
 func TestAFrozenAccountSaysSo(t *testing.T) {

@@ -219,8 +219,9 @@ func (st *twState) rearm() {
 	*st = twState{trips: st.trips}
 }
 
-// Rearm watches an account again that an admin has just enabled. A freeze
-// leaves the tripwire tripped, and tripped it neither counts nor alerts.
+// Rearm clears counter, lock, and tripped flag, for an admin who asks for it or
+// has just enabled the account: a freeze leaves the tripwire tripped, and tripped
+// it neither counts nor alerts.
 func (t *Tripwire) Rearm(account string) {
 	if t == nil {
 		return
@@ -264,8 +265,9 @@ func (t *Tripwire) lockFor() time.Duration {
 	return t.LockFor
 }
 
-// Reset clears counter, lock, and tripped flag (admin action).
-func (t *Tripwire) Reset(account string) {
+// Forget drops everything about an account that is deleted, the number of its
+// trips included. One made later under the same id begins at zero.
+func (t *Tripwire) Forget(account string) {
 	if t == nil {
 		return
 	}

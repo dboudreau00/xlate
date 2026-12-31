@@ -396,7 +396,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		} else if trip = s.trip.RecordDenied(id, ip); !s.store.Has(id) {
 			// Deleted meanwhile: an account made later under the same id must
 			// not begin with somebody else's refusals.
-			s.trip.Reset(id)
+			s.trip.Forget(id)
 			trip = nil
 		}
 	}
@@ -958,7 +958,7 @@ func (s *Server) handleTripwireReset(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "account not found")
 		return
 	}
-	s.trip.Reset(id)
+	s.trip.Rearm(id)
 	s.auditEmit("admin", "tripwire.reset", map[string]any{"account": id})
 	writeJSON(w, http.StatusOK, map[string]any{"account": id, "tripwire": s.trip.Status(id)})
 }
@@ -1015,7 +1015,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	s.trip.Reset(id)
+	s.trip.Forget(id)
 	s.limiter.Forget(id)
 	s.forgetShapes(id)
 	s.stats.Forget(id)

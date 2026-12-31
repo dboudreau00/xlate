@@ -404,10 +404,10 @@ func TestTripwireTripLockRearmReset(t *testing.T) {
 	if info := tw.RecordDenied("acme", "10.0.0.1"); info != nil {
 		t.Fatal("single attempt after re-arm tripped")
 	}
-	// Manual reset clears everything.
-	tw.Reset("acme")
+	// Manual reset clears everything but the number of trips.
+	tw.Rearm("acme")
 	st := tw.Status("acme")
-	if st["state"] != "armed" || st["count"] != 0 {
+	if st["state"] != "armed" || st["count"] != 0 || st["trips"] != 1 {
 		t.Fatalf("status after reset = %v", st)
 	}
 }

@@ -324,7 +324,7 @@ All under `Authorization: Bearer <admin token>`:
 | `GET/PUT/DELETE /api/admin/accounts/{id}` | read / replace / remove |
 | `POST /api/admin/accounts/{id}/rotate` | `{"side":"a\|b","kind":"inbound\|outbound"}` → new token |
 | `POST /api/admin/accounts/{id}/test` | dry run: translated preview (transforms included), nothing forwarded |
-| `POST /api/admin/accounts/{id}/tripwire/reset` | clear counter, lock, and tripped flag |
+| `POST /api/admin/accounts/{id}/tripwire/reset` | clear counter, lock, and tripped flag; the number of `trips` stays |
 | `GET /api/admin/tripwire` | tripwire state for all accounts |
 | `GET /api/admin/logs?account=&limit=` | activity ring, newest first; `limit` is 100 unless given and at most 5000, `size` is how many requests the ring holds |
 | `GET /api/admin/stats` | node counters for the dashboard |
@@ -451,7 +451,7 @@ Refused attempts (401s) are counted per account over a sliding `-trip-window`. A
    - `freeze`: the account is persisted disabled (`403` until an admin enables it again, which also arms the tripwire again). Survives restart. Stays tripped until then: authentication is checked before the enabled flag, so a bad token still answers `401`, and re-alarming on it would be noise. While the freeze is being saved, the account answers `429` as in mode `lock`. If the account cannot be saved as disabled, it is locked for `-trip-lock` instead, the alert says so, and the next trip tries again. An account that an admin had already disabled is left as it is: the trip is recorded and the alert says so, but there is no `account.frozen`.
    - `alert`: notify only. Re-arms once the window drains fully, so a later campaign alerts again rather than the account alerting once per process lifetime. Bad tokens that keep coming, however slowly, are one campaign and one alert.
 
-The cumulative trip count (`trip_number` in alerts, `trips` in the admin API) survives a re-arm — an account on its fifth trip is a different conversation from one on its first.
+The cumulative trip count (`trip_number` in alerts, `trips` in the admin API) survives a re-arm and an admin's reset, and ends with the account or the process — an account on its fifth trip is a different conversation from one on its first.
 
 Design notes: the gate sits **in front of** authentication — during an active credential-guessing burst the safe state is closed. The tripping attempt itself still receives `401`; everything after answers `429`, a request that was already past the gate included. Only 401s feed the counter (a disabled account hammered with 403s can't succeed differently, and counting them would re-alarm forever). Trigger counting is per-account, not per-IP, so rotating sources doesn't evade it; per-IP tallies ride along in the alert for attribution. One shared NAT can't false-trip an account — legitimate users don't generate 401 floods.
 
