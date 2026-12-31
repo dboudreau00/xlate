@@ -480,4 +480,8 @@ func (a *Alerter) post(body []byte) error {
 
 type httpStatusError struct{ code int }
 
-func (e *httpStatusError) Error() string { return "webhook returned " + http.StatusText(e.code) }
+// The number is what counts: many codes, those of a proxy in front of a receiver
+// that is down among them, have no name here.
+func (e *httpStatusError) Error() string {
+	return strings.TrimSpace(fmt.Sprintf("webhook returned %d %s", e.code, http.StatusText(e.code)))
+}

@@ -513,6 +513,16 @@ func TestAlertRetryAndFailureRecord(t *testing.T) {
 	}
 }
 
+// A receiver behind a proxy that is down answers with a code that has no name, and
+// the record gave no reason at all.
+func TestAlertFailureNamesTheStatus(t *testing.T) {
+	for code, want := range map[int]string{522: "webhook returned 522", 404: "webhook returned 404 Not Found"} {
+		if got := (&httpStatusError{code}).Error(); got != want {
+			t.Errorf("%d: %q, want %q", code, got, want)
+		}
+	}
+}
+
 // Webhook URLs carry credentials wherever a URL has room for one. net/http
 // writes the URL in its own way, so a search for the configured text misses it.
 func TestAlertFailureNamesTheHostOnly(t *testing.T) {
