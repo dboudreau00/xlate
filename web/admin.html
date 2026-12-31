@@ -329,6 +329,7 @@
   .maprow .fx{background:none;border:none;color:var(--faint);cursor:pointer;font:700 10px/1 var(--mono);letter-spacing:.06em;padding:6px 2px}
   .maprow .fx:hover{color:inherit}
   .maprow .fx.on{color:var(--sideA)}
+  #map-rows [aria-invalid]{box-shadow:inset 0 0 0 1px var(--err)}
   .pairwrap{border-bottom:1px solid var(--line)}
   .pairwrap:last-child{border-bottom:none}
   .pairwrap .maprow{border-bottom:none}
@@ -364,7 +365,9 @@
     border:1px solid var(--line);border-radius:8px;padding:12px 16px;font-size:13px;z-index:60;
     box-shadow:0 4px 12px rgba(0,0,0,.08);opacity:0;pointer-events:none;transition:opacity .18s}
   .toast.show{opacity:1}
-  .toast.err{border-color:rgb(var(--err-rgb) / .4);color:var(--err)}
+  .toast.err{border-color:rgb(var(--err-rgb) / .4);color:var(--err);max-width:min(520px,calc(100vw - 48px));
+    max-height:50vh;overflow:auto;overflow-wrap:anywhere}
+  .toast.err.show{pointer-events:auto}
   .hidden{display:none !important}
 
   .pagehead{display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}
@@ -684,7 +687,7 @@
   </section>
 </main>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
 "use strict";
@@ -719,13 +722,33 @@ const MARK_HUB = `<svg viewBox="0 0 28 16" aria-hidden="true"><circle cx="3.5" c
   `<path d="M17.5 8h4" class="mk-bl" stroke-width="1.6"/><circle cx="24.5" cy="8" r="3" class="mk-b"/></svg>`;
 
 let toastTimer = null;
-function toast(msg, isErr) {
+/* Good news leaves by itself. An error can be long and has to be acted on, so it
+   stays until the next click or view, or, with from, until what failed works. */
+function toast(msg, isErr, from) {
   const t = $("toast");
+  t.dataset.from = from || "";
+  // A poll that fails again has nothing new to say to a screen reader.
+  if (isErr && t.className === "toast show err" && t.textContent === msg) return;
   t.textContent = msg;
   t.className = "toast show" + (isErr ? " err" : "");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.className = "toast", 2600);
+  if (!isErr) toastTimer = setTimeout(hideToast, 2600);
 }
+function hideToast() {
+  const t = $("toast");
+  t.classList.remove("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.textContent = ""; }, 200);   // when it has faded
+}
+function dropError(from) {
+  const t = $("toast");
+  if (t.className === "toast show err" && (!from || t.dataset.from === from)) hideToast();
+}
+// Before the click does its work, which may be to report the next error.
+document.addEventListener("click", e => {
+  if ($("toast").contains(e.target) && String(getSelection())) return;   // being copied
+  dropError();
+}, true);
 
 const UNREACHABLE = "The server cannot be reached";
 /* Resolves to the decoded answer, or to its text with { text: true }. */
@@ -745,7 +768,8 @@ async function api(path, opts = {}) {
   if (r.status === 204) return null;
   let text = "", body = null;
   try { text = await r.text(); body = JSON.parse(text); } catch (_) {}
-  if (!r.ok) throw new Error((body && body.error) || ("HTTP " + r.status));
+  if (!r.ok) throw Object.assign(new Error((body && body.error) || ("HTTP " + r.status)),
+    { fields: (body && body.fields) || [] });
   return opts.text ? text : body;
 }
 
@@ -819,6 +843,7 @@ $("theme").addEventListener("click", () =>
 /* ---------- tabs ---------- */
 function showView(name) {
   fresh("view");
+  dropError();
   ["dashboard", "accounts", "editor", "activity"].forEach(v =>
     $("view-" + v).classList.toggle("hidden", v !== name));
   document.querySelectorAll(".tab").forEach(b =>
@@ -870,7 +895,8 @@ setInterval(health, 10000);
 /* ---------- accounts list ---------- */
 async function loadAccounts() {
   try { S.accounts = await api("/api/admin/accounts") || []; }
-  catch (e) { toast(e.message, true); return; }
+  catch (e) { toast(e.message, true, "accounts"); return; }
+  dropError("accounts");
   let tw = {};
   try { tw = await api("/api/admin/tripwire") || {}; } catch (_) {}
   const tb = $("accounts-body");
@@ -1179,6 +1205,22 @@ function renderMapRows() {
     wrap.appendChild(box);
   });
 }
+/* Marks the inputs a refused save named. rows are the rows as they were sent:
+   some may have been added or removed since. */
+function markRows(fields, rows) {
+  for (const f of fields) {
+    const m = /^map\[(\d+)\]\.(?:(a|b)$|transform\.(a|b)_format)/.exec(f.field);
+    const box = m && $("map-rows").children[S.E.map.indexOf(rows[m[1]])];
+    const el = box && box.querySelector(m[2] ? ".i" + m[2] : `.trow [data-tside="${m[3]}"].tcust:not(.hidden)`)
+      || box && m[3] && box.querySelector(`.trow select[data-tside="${m[3]}"]`);
+    if (!el) continue;
+    el.setAttribute("aria-invalid", "true");
+    el.title = f.message;
+  }
+}
+function unmark(el) { el.removeAttribute("aria-invalid"); el.removeAttribute("title"); }
+$("map-rows").addEventListener("input", e => { if (e.target.ariaInvalid) unmark(e.target); });
+
 $("btn-addpair").addEventListener("click", () => {
   S.E.map.push({ a: "", b: "" });
   renderMapRows();
@@ -1275,7 +1317,12 @@ $("btn-save").addEventListener("click", () => change(async () => {
         "here, so you can look at the account in another tab first."))
       throw new Error("Not saved. Changed elsewhere since it was opened here: " + lost.join("; "));
   }
-  const saved = await api(url, { method: create ? "POST" : "PUT", body });
+  const rows = [...E.map];
+  $("map-rows").querySelectorAll("[aria-invalid]").forEach(unmark);
+  const saved = await api(url, { method: create ? "POST" : "PUT", body }).catch(e => {
+    if (S.E === E) markRows(e.fields || [], rows);
+    throw e;
+  });
   toast(create ? "Account created" : "Saved");
   const tw = await tripwireOf(saved.id);   // enabling an account arms it again
   if (S.E !== E) return;   // another account is open by now
@@ -1504,6 +1551,7 @@ async function loadLogs() {
     const q = $("log-account").value;
     const r = await api("/api/admin/logs?limit=200" + (q ? "&account=" + encodeURIComponent(q) : ""));
     if ($("log-account").value !== q) return;   // another account was picked meanwhile
+    dropError("logs");
     const rows = r.entries || [];
     $("log-cap").textContent = r.size;
     $("log-empty").classList.toggle("hidden", rows.length > 0);
@@ -1529,7 +1577,7 @@ async function loadLogs() {
         <td class="hint" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.err || "")}">${esc(e.err || "")}</td>
       </tr>`;
     }).join("");
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { toast(e.message, true, "logs"); }
 }
 $("btn-logs").addEventListener("click", loadLogs);
 $("log-account").addEventListener("change", loadLogs);
@@ -1583,7 +1631,8 @@ async function loadDash() {
   try {
     [d, accounts] = await Promise.all([api("/api/admin/stats"), api("/api/admin/accounts")]);
     tw = await api("/api/admin/tripwire").catch(() => ({}));
-  } catch (e) { toast(e.message, true); return; }
+  } catch (e) { toast(e.message, true, "dash"); return; }
+  dropError("dash");
   S.accounts = accounts || [];
   tw = tw || {};
   const s = d.stats, rows = new Map((s.accounts || []).map(r => [r.account, r]));
